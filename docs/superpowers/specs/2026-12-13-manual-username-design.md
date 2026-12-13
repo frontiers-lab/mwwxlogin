@@ -247,7 +247,7 @@ private const SESSION_USERNAME_STAGE = 'WeChatLogin:usernameStage';
 - `wechatlogin-username-placeholder`：输入框占位符。
 - `wechatlogin-error-username-invalid`：用户名不符合规则，请重填。
 - `wechatlogin-error-username-taken-manual`：用户名已被占用，请换一个。
-- `wechatlogin-error-username-race`：用户名刚被占用，请换一个（钩子使用）。
+- `wechatlogin-error-username-race`：用户名刚被占用，需要重新发起微信登录再选名（钩子使用）。
 
 `LoginFormValidErrorMessages` 钩子加入上述错误键，保证登录页能显示它们。
 
@@ -334,7 +334,7 @@ CI 不接触真实微信密钥；扩展配置由测试使用占位值。
 
 ## 9. 文档更新
 
-- `README.md`：Features、配置表（`WeChatLoginUsernameMode` 默认 `manual`）、登录流程、Security notes（自选名意味着失去 HMAC 防抢注；冲突可重试；重命名需管理员）、中文快速开始。
+- `README.md`：Features、配置表（`WeChatLoginUsernameMode` 默认 `manual`）、登录流程、Security notes（自选名意味着失去 HMAC 防抢注；我们自己的校验冲突可重试，抢注竞态需重启微信登录；重命名需管理员）、中文快速开始。
 - `docs/configuration.md`：`manual`/`hash`/`nickname` 三种模式、预填行为、校验规则、密码/邮箱说明。
 - `docs/architecture.md`：时序图加入「continue #1 → UI → continue #2」。
 - `docs/centralauth.md`：全局名冲突、跨 wiki 同名建号限制。
