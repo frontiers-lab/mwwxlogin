@@ -77,7 +77,9 @@ For a WeChat identity that is not linked yet:
 1. The extension reserves the identity row (no account owner yet).
 2. MediaWiki auto-creates the local account (needs `autocreateaccount`).
 3. The extension creates the CentralAuth global account with **no usable
-   password** (`CentralAuthUser::register( null, '' )`).
+   password** (`CentralAuthUser::register( null, $email )`, where `$email` is
+   the account's email address if one is known — not a hard-coded empty
+   string).
 4. The extension attaches the local account to the global account.
 5. CentralAuth's own `autoCreatedAccount` runs and normalises the attachment.
 
@@ -90,6 +92,14 @@ and global creation can leave a local account with no global account and no
 mapping. An administrator should fix CentralAuth and then attach/remove the
 local account manually. The extension will not silently adopt an existing
 local name on a later login (that would be an account-takeover risk).
+
+If attaching the local account to the global account (or recording the
+mapping) fails, the login is **reported as failed** to the user; it is never
+silently treated as a successful login with an unattached or unmapped
+account. There is no fallback path that attaches an existing same-name global
+account without the ownership check below — every path that attaches, lists
+or unlinks links in central mode verifies that the local account is attached
+to the global account the identity row points at, and refuses otherwise.
 
 ### Why a generated-name collision is fatal
 
@@ -185,7 +195,23 @@ SUL3 moves the login form to a shared domain. Two consequences:
 2. CentralAuth's shared-domain restrictions may filter local providers and
    special pages. Add WeChatLogin explicitly if needed.
 
-Example (verify the exact key names against your CentralAuth version):
+The relevant `$wgCentralAuthSul3SharedDomainRestrictions` keys, as used by
+CentralAuth, are:
+
+| Key | Value | Purpose |
+| --- | --- | --- |
+| `allowedLocalProviders['primaryauth']` | list of provider ids | Local primary providers allowed to run on the shared login domain. Add `WeChatLoginPrimaryAuthenticationProvider`. |
+| `allowedSpecialPages` | list of special page names | Special pages allowed on the shared domain. Add `WeChatLogin`. |
+| `centralSpecialPagesUnauthenticated` | list of special page names | Central special pages reachable before login. The OAuth callback must be reachable unauthenticated, so add `WeChatLogin` here as well. |
+
+> **Not tested:** this SUL3 setup is a documented configuration recipe, not
+> something exercised by this extension's test suite, and the exact key
+> names/semantics depend on your CentralAuth version. Verify them against
+> the CentralAuth version you deploy (its `extension.json`/config schema and
+> `Special:Version`) and test the full login, link and callback flow on a
+> staging farm before relying on it.
+
+Example:
 
 ```php
 $wgCentralAuthEnableSul3 = true;
@@ -222,11 +248,14 @@ The mapping stores `wli_global_id`, not only the username. On login,
 page looks up by global id as well.
 
 If a global account is deleted and a new account later takes the same name, the
-old mapping still points at the old global id. `resolveGlobalName()` falls back
-to `wli_username` only if the id cannot be resolved; if that name now belongs to
-a different global account, the login would target the new account. To avoid
-that, delete stale rows when deleting a global account, or have the user unlink
-before deletion.
+old mapping still points at the old global id. `resolveGlobalName()` deliberately
+does **not** fall back to the stored `wli_username` when the id cannot be
+resolved: it returns no account, and the login fails instead of targeting
+whoever now owns that name. `wli_username` is a display/last-known-name field
+only and is never used to resolve an account. Still, delete stale rows when
+deleting a global account (or have the user unlink before deletion) so the
+dead mapping does not linger; see the stale-row procedure in
+[deployment.md](deployment.md).
 
 ## CentralAuth removal
 
@@ -239,6 +268,22 @@ If CentralAuth is removed:
 - Existing users have no local mapping; they can log in with their wiki password
   and link WeChat again. Plan a migration if this matters.
 
+## Unionid appearing later, and identity conflicts
+
+If the apps are bound to one Open Platform account only after users have
+already linked by `openid`, the unionid is backfilled onto the existing
+identity row the next time it is returned, so later logins from either app
+resolve to the same account. If, however, the unionid already belongs to one
+identity row while the `(appid, openid)` pair belongs to a different one (the
+classic result of the same person having created two accounts before the apps
+were bound), login fails with an explicit unionid-conflict error. The
+extension never merges two existing accounts by itself: an administrator must
+decide which account survives and merge the identity rows manually (or with
+the maintenance tooling, if provided) — see
+[deployment.md](deployment.md). To avoid creating such split identities in
+the first place, multi-app deployments should set
+`$wgWeChatLoginUnionIdPolicy = 'require';` from the start.
+
 ## Checklist
 
 - [ ] CentralAuth installed and working.
@@ -249,5 +294,8 @@ If CentralAuth is removed:
 - [ ] `update.php` run with CentralAuth loaded.
 - [ ] WeChat callback domain covers the login domain(s).
 - [ ] SUL3: provider/special page allowed in
-      `$wgCentralAuthSul3SharedDomainRestrictions`.
+      `$wgCentralAuthSul3SharedDomainRestrictions` (keys verified against
+      your CentralAuth version; SUL3 is not covered by this extension's
+      tests — test login/link/callback on staging).
+- [ ] Multiple apps: `$wgWeChatLoginUnionIdPolicy = 'require';`.
 - [ ] Central database backed up.

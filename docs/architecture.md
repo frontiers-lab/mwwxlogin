@@ -20,7 +20,7 @@
 | `WeChatLoginStore` | SQL for identity/app rows, transactions, local vs CentralAuth database. |
 | `WeChatLoginAccountManager` | Username generation, account lookup, CentralAuth global account create/attach, link/unlink policy. |
 | `SpecialWeChatLogin` | Callback, direct start, link, unlink and manage UI. |
-| `WeChatLoginHooks` | Login form CSS, schema updates, read whitelist, personal menu link. |
+| `WeChatLoginHooks` | `AuthManagerVerifyAuthentication` race guard, `AuthChangeFormFields` username-form labelling, login form CSS, schema updates, read whitelist, error-message whitelist, personal menu link. |
 
 Dependency direction:
 
@@ -110,8 +110,11 @@ The flow is identical; the differences are:
    - stores `wli_global_id`.
 6. CentralAuth's own `autoCreatedAccount` (sort 10) sees the global account and
    attaches/normalises the local name (idempotent).
-7. `postAuthentication` ensures the local account is attached and cleans up
-   session data.
+7. `postAuthentication` verifies the local account is attached and cleans up
+   session data. If attaching or recording the mapping fails, the login is
+   failed visibly; no path silently attaches an unverified same-name global
+   account, and link listing/unlinking in central mode verify attachment
+   too.
 8. CentralAuth's `postAuthentication` requests an edge login on the next
    pageview, which is how the other wikis pick up the session.
 
@@ -162,7 +165,9 @@ local user with that name, it does not create an account; it simply proceeds to
 log the current session in as that user (`AuthManager.php:809`). Attaching the
 WeChat identity to that account would be an account takeover.
 
-The provider therefore sets `SESSION_IS_NEW` for every manual-mode login and
+The provider therefore writes `SESSION_IS_NEW` on **every** pending-login
+path (true only for a manual-mode login that is about to create an account;
+false for legacy modes and already-linked logins) and sets
 `SESSION_AUTO_CREATED` in `autoCreatedAccount()` (only called when AuthManager
 really created the account). The `AuthManagerVerifyAuthentication` hook runs
 before the session user is switched and fails the login with
@@ -219,8 +224,21 @@ Lookup order:
 This means two apps bound to the same Open Platform account share one identity.
 Apps that are not bound (no unionid) produce separate identities.
 
-All login-path reads use the primary database to avoid replication lag right
-after a link is created. The manage page may use replicas.
+When a unionid first appears for an identity that was previously linked by
+`openid` only, it is backfilled onto that identity row. If the unionid and
+the `(appid, openid)` pair resolve to two different existing identities, the
+login fails with an explicit conflict error and an administrator must merge
+the rows; the extension never picks one silently and never merges accounts
+by itself.
+
+Login-path reads use the primary database to avoid replication lag right
+after a link is created. The manage page's link listing also prefers the
+primary database and only falls back to a replica when the primary is
+read-only/unavailable; the same applies to identity lookup fallbacks. That
+fallback trades freshness for availability: in a replication-lag window a
+just-unlinked identity or a just-locked account may still be visible to a
+replica read, so revocation is not instantaneous while the primary is
+unavailable. See [deployment.md](deployment.md).
 
 ## Transactions and races
 
@@ -256,10 +274,23 @@ The provider consumes the state in `continuePrimaryAuthentication`; the special
 page consumes it for link mode. Both paths remove it before doing work, so a
 replayed callback cannot reuse it. Expired entries are removed lazily.
 
+## Link / unlink
+
+Starting a link is a POST from `Special:WeChatLogin/manage` carrying a CSRF
+token (as is unlinking); a bare GET does not start the OAuth flow. The state
+records the mode and the local user id, and the callback re-checks that the
+current user is still that user before linking. In central mode, listing and
+unlinking verify that the local account is attached to the global account the
+identity points at.
+
 ## Error handling
 
 - WeChat/network errors become `StatusValue` messages and are shown on the
-  login/error page. The raw WeChat `errmsg` is logged, not shown.
+  login/error page, which offers a return link (to the login page, or to the
+  manage page for link errors). The raw WeChat `errmsg` is logged, not shown.
+  User-facing wording distinguishes configuration-class errcodes ("site
+  configuration problem, contact an administrator", with the numeric code)
+  from retry-class ones ("start again / wait").
 - A FAIL from the provider is displayed by `SpecialWeChatLogin`; AuthManager's
   login form also knows the message keys via `LoginFormValidErrorMessages`.
 - `postAuthentication` sees FAIL and deletes an unlinked reservation. It does
@@ -274,6 +305,11 @@ Channel: `WeChatLogin`.
 
 Logged:
 
+- configuration problems at warning level (skipped/normalised apps and
+  settings, multi-app `prefer` unionid policy, …) — misconfiguration is
+  never silent
+- ordinary business failures (rejected logins, conflicts, attach failures)
+  at info level, with the message key
 - appid
 - short openid fingerprint (SHA-256 prefix)
 - username/global id on success

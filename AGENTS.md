@@ -29,12 +29,25 @@ These are security and correctness invariants. Do not "simplify" them away.
    form field or a cookie you control.
 3. **A WeChat identity maps to at most one wiki account.** `unionid` is unique
    when present; `(appid, openid)` is unique. The store enforces this with
-   indexes and conflict checks.
+   indexes and conflict checks. A unionid that appears after an identity was
+   linked by `openid` is backfilled onto that identity; if the unionid and
+   the `(appid, openid)` pair resolve to two different existing identities,
+   fail with an explicit conflict error (administrator merge required) —
+   never pick one silently and never merge accounts automatically. With
+   multiple apps, `prefer` unionid policy logs a configuration warning
+   (`require` is the safe setting), and a failed userinfo request with no
+   unionid must not auto-create an unlinked identity even under `prefer`
+   (fail-closed).
 4. **Never attach an existing global account silently.** If a CentralAuth global
    account exists for the name but the local account is not attached, explicit
    linking must fail with `wechatlogin-error-account-conflict`. Attaching is
    only allowed when this extension just created the global account or the
-   account is already attached.
+   account is already attached. This is enforced on **every** path — login
+   attach, link, link listing and unlink all verify attachment/ownership;
+   there is no "ensure attached" fallback that attaches an unverified
+   same-name global account. If attaching or recording the mapping fails, the
+   login fails visibly; it must never report success with an unattached or
+   unmapped account.
 5. **A generated username collision is fatal; a user-chosen collision is
    recoverable.** In the legacy `hash`/`nickname` modes, generating a suffixed
    name on collision could let a user bypass a CentralAuth lock, so
@@ -44,7 +57,8 @@ These are security and correctness invariants. Do not "simplify" them away.
    `wechatlogin-error-username-taken-manual`) and the user tries again.
 6. **Only generated usernames are HMAC-derived.** In the legacy modes the name
    ends with an HMAC of the identity keyed by `$wgSecretKey`, which makes it
-   unpredictable and prevents pre-registration. The default `manual` mode uses
+   unpredictable and prevents pre-registration. If `$wgSecretKey` is empty the
+   legacy modes fail closed; never fall back to a known constant key. The default `manual` mode uses
    the name the user chose; it deliberately has no anti-squatting property.
    Keep the HMAC code path intact for the legacy modes. Do not replace it with
    a plain hash, timestamp, random value or raw nickname.
@@ -61,7 +75,10 @@ These are security and correctness invariants. Do not "simplify" them away.
    `WeChatLoginAccountManager`. Never import a CentralAuth class at the top of
    a file that can load without CentralAuth.
 10. **No secrets, codes or tokens in logs.** Log `appid`, a short openid
-    fingerprint and error codes only. `WeChatLoginClient` uses
+    fingerprint and error codes only. Conversely, misconfiguration must never
+    be silent: every skipped/normalised/clamped config value logs a warning
+    on the `WeChatLogin` channel (setting/app key and offending value, never
+    the secret), and ordinary business failures log at info level. `WeChatLoginClient` uses
     `HttpRequestFactory::create()` (not `get()`) so the URL containing the app
     secret is not logged by the HTTP factory.
 
@@ -96,7 +113,12 @@ tests/manual/smoke.php                 standalone config/client/username checks
 tests/lint/check-i18n.php              message-key parity across i18n files
 .github/workflows/ci.yml               lint + MediaWiki 1.43 PHPUnit CI
 docs/                                  longer architecture/setup notes
+maintenance/
+  mergeIdentities.php                  admin: merge two identity rows
+  cleanupReservations.php              admin: delete stale reservations
 ```
+
+
 
 ## Request flows
 
@@ -136,8 +158,11 @@ bypass permissions, anti-spoof and CentralAuth hooks.
 
 ### Link
 
+Starting a link is POST-only with a CSRF token from the manage page (a bare
+GET must not start the flow), like unlinking.
+
 ```
-Special:WeChatLogin/link (logged in)
+Special:WeChatLogin/manage (logged in) --POST+token--> Special:WeChatLogin/link
   -> stateManager->create(mode=link, user=<id>)
   -> redirect to WeChat
   -> Special:WeChatLogin/callback
@@ -150,7 +175,9 @@ Special:WeChatLogin/link (logged in)
 ### Unlink
 
 `Special:WeChatLogin/unlink` is POST-only and requires an edit token salted with
-`wechatlogin-unlink`. The manage page renders one form per identity.
+`wechatlogin-unlink`. The manage page renders one form per identity. In
+central mode, listing and unlinking verify the local account is attached to
+the global account the identity row points at (invariant 4).
 
 ## Database
 
@@ -160,7 +187,9 @@ Two tables:
   and unique; `wli_user_id` (local) or `wli_global_id` (CentralAuth) is the
   owner. `wli_username` is the canonical username at link time.
 - `wechatlogin_app`: one row per `(appid, openid)`; unique on the pair, indexed
-  by identity. Stores the latest nickname only (profiles are not synced).
+  by identity. Stores the latest nickname only (profiles are not synced; the
+  avatar URL is not stored or displayed). Nickname-as-real-name applies only
+  at account creation and never overwrites/refills the field on later logins.
 
 The same SQL file creates both tables. In central mode it is applied to the
 `virtual-centralauth` domain via
@@ -204,8 +233,9 @@ for f in i18n/*.json; do python3 -m json.tool "$f" > /dev/null; done
 ```
 
 `.github/workflows/ci.yml` runs the same checks, then installs MediaWiki 1.43
-with MariaDB and runs the extension's PHPUnit tests. Keep it green; do not make
-it depend on real WeChat credentials.
+(with CentralAuth, and a SQLite job; PHP 8.1 floor included) and runs the
+extension's PHPUnit tests. Keep it green; do not make it depend on real
+WeChat credentials.
 
 PHPUnit tests use MediaWiki's test framework. From a MediaWiki checkout with
 this extension installed:
@@ -216,9 +246,13 @@ composer phpunit -- --testsuite extensions --filter WeChatLogin
 php tests/phpunit/phpunit.php extensions/WeChatLogin/tests/phpunit
 ```
 
-The unit tests cover config normalisation, authorize URL construction and
-username generation. Database flows need an integration test with a real wiki;
-do not claim they pass without running them.
+The tests cover config normalisation/validation warnings, authorize URL
+construction, client token/userinfo error handling, username generation
+(including empty-SecretKey fail-closed), the state manager, and store
+behaviour (lookup, reservation, unionid backfill/conflict, unlink) against a
+test database. A full CentralAuth farm (SUL2/SUL3) and the live WeChat
+endpoints are still not covered; do not claim they pass without running them
+on a real farm/app.
 
 ## Code style
 
@@ -269,9 +303,11 @@ do not claim they pass without running them.
 - **CentralAuth ownership.** `attachCreatedUser()` may attach an existing global
   account only when this login created it (`createGlobalAccount()` succeeded)
   or the identity row's `wli_global_id` already points at it. Do not restore
-  the old "attach any existing but unattached global account" behavior; with
-  user-chosen names that would adopt a same-name account created on another
-  wiki.
+  the old "attach any existing but unattached global account" behavior (the
+  former `ensureLocalAttached` fallback) on any path; with user-chosen names
+  that would adopt a same-name account created on another wiki. Attach
+  failure must fail the login visibly, and `listLinks`/`unlink` verify
+  attachment in central mode.
 - **Callback domain.** `redirect_uri` must be on the same wiki/session domain
   as the login start. A cross-domain callback will lose the AuthManager session
   state unless CentralAuth's shared session/SUL3 setup provides it.

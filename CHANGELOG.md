@@ -1,6 +1,54 @@
 # Changelog
 
-## 1.1.0
+## 1.2.0 — 2026-12-13
+
+Security and correctness fixes from a full audit; several behaviours change,
+so read the upgrade notes in `docs/deployment.md` and
+`docs/configuration.md`.
+
+- CentralAuth ownership (invariant 4) is now enforced on every path: the
+  fallback that attached an existing same-name global account without an
+  ownership check is removed, and link listing/unlinking verify attachment.
+  If attaching (or recording the mapping) fails, the login fails visibly
+  instead of silently succeeding with an unattached account.
+- Unionid handling: a unionid that appears after an identity was linked by
+  `openid` is backfilled; if the unionid and the `(appid, openid)` pair
+  belong to two different identities, login fails with an explicit conflict
+  error and administrator merge guidance instead of guessing.
+- Multi-app deployments with `$wgWeChatLoginUnionIdPolicy = 'prefer'` now get
+  a configuration warning (use `require`). If the userinfo request fails and
+  no unionid is available, an unlinked identity is not auto-created even
+  under `prefer` (fail-closed).
+- Configuration errors are no longer silent: skipped/normalised apps and
+  settings (unknown type/scope/mode/policy, duplicate `appid`, unknown
+  `label` message key, clamped numbers, non-HTTPS redirect URI, …) log a
+  warning on the `WeChatLogin` channel. `appid`/`secret` are trimmed, the
+  unionid policy is case-insensitive, boolean settings are parsed strictly,
+  and an unknown `label` falls back to the per-type default.
+- Empty `$wgSecretKey` now fails closed in the legacy `hash`/`nickname`
+  username modes instead of deriving predictable names from a known constant.
+- Starting a link is now POST + CSRF token from
+  `Special:WeChatLogin/manage` (a bare GET no longer starts the flow), like
+  unlinking. Error pages offer a return link to the login/manage page.
+- Button labels differ by app type by default (scan vs. inside-WeChat),
+  presentation is scene-aware, link buttons use binding wording, and button
+  colours meet WCAG AA contrast.
+- WeChat API errors are split for users: configuration-class errcodes say
+  "site configuration problem, contact an administrator"; retry-class ones
+  say to start again or wait. A failed userinfo request (incl. `48001`) is
+  documented and handled per unionid policy instead of being silently
+  swallowed.
+- Nickname-as-real-name now applies only at account creation and never
+  overwrites/refills the field on later logins. The WeChat avatar is not
+  stored or displayed.
+- Documentation corrected and expanded (CentralAuth renames, replica
+  fallback, SUL3 keys, logging setup, deployment checklist, disable/
+  uninstall, manual SQL for admin unlink/stale rows/identity merge/store
+  migration, AutoCreate default-on risk).
+- Tests/CI expanded: StateManager, Store and Client coverage, and CI installs
+  CentralAuth and SQLite and runs the PHP 8.1 floor.
+
+## 1.1.0 — date not recorded
 
 - New accounts created through WeChat now ask the user to choose a wiki
   username (`$wgWeChatLoginUsernameMode = 'manual'`, the new default).
@@ -25,7 +73,7 @@
   `Special:ChangePassword`.
 - Added CI (PHP lint, JSON/i18n parity, MediaWiki 1.43 PHPUnit).
 
-## 1.0.0
+## 1.0.0 — date not recorded
 
 Initial release.
 
