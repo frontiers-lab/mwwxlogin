@@ -6,6 +6,18 @@
 --
 -- In CentralAuth mode this file is applied to the virtual-centralauth
 -- database instead of the local wiki database.
+--
+-- There are deliberately no foreign keys: in central mode these tables live
+-- in the CentralAuth database while the user/globaluser rows they reference
+-- may live in other databases, so no FK to them is possible; and the
+-- app -> identity link is kept FK-free as well so the schema stays identical
+-- in local and central mode and reservation cleanup can delete rows in any
+-- order. Uniqueness (one account per unionid, one identity per
+-- (appid, openid)) is enforced by the unique indexes below, and referential
+-- integrity is maintained by WeChatLoginStore.
+--
+-- Column byte limits match across dialects: username 255, unionid 128,
+-- appid 64, openid 128, nickname 255 bytes.
 
 CREATE TABLE IF NOT EXISTS /*_*/wechatlogin_identity (
   wli_id INT UNSIGNED NOT NULL AUTO_INCREMENT,

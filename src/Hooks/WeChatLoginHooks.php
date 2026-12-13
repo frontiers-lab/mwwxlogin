@@ -3,6 +3,12 @@
  * Hook handlers: login form styling, schema updates, read whitelist and the
  * personal-tools link to the manage page.
  *
+ * These are static handlers registered in extension.json, so there is no
+ * constructor to inject services (config, logger) into; they fetch the
+ * config service / logger the same way onLoadExtensionSchemaUpdates always
+ * has. Migrating to HookHandlers would let extension.json inject both, but
+ * that registration change is outside this file.
+ *
  * @license GPL-2.0-or-later
  */
 
@@ -13,6 +19,7 @@ use MediaWiki\Auth\AuthManager;
 use MediaWiki\Extension\WeChatLogin\Auth\WeChatBeginAuthenticationRequest;
 use MediaWiki\Extension\WeChatLogin\Auth\WeChatLoginPrimaryAuthenticationProvider;
 use MediaWiki\Extension\WeChatLogin\Auth\WeChatLoginUsernameRequest;
+use MediaWiki\Html\Html;
 use MediaWiki\Installer\DatabaseUpdater;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MediaWikiServices;
@@ -113,10 +120,24 @@ class WeChatLoginHooks {
 
 		$name = strtolower( $title->getDBkey() );
 		foreach ( [ 'userlogin', 'createaccount', 'centrallogin', 'wechatlogin' ] as $special ) {
-			if ( str_starts_with( $name, $special ) ) {
+			if ( $name === $special || str_starts_with( $name, $special . '/' ) ) {
 				$out->addModuleStyles( 'ext.wechatlogin.styles' );
-				return;
+				break;
 			}
+		}
+
+		// Special:WeChatLogin redirects here with this flag when AuthManager
+		// asks for a RESTART, so the bounce back to the login form carries
+		// an explanation instead of looking like nothing happened. The flag
+		// only ever shows this fixed notice text.
+		if ( $name === 'userlogin'
+			&& $out->getRequest()->getText( 'wechatlogin-notice', '' ) === 'restart'
+		) {
+			$out->prependHTML( Html::rawElement(
+				'div',
+				[ 'class' => 'warningbox mw-wechatlogin-notice', 'role' => 'status' ],
+				Message::newFromKey( 'wechatlogin-error-restart' )->parse()
+			) );
 		}
 	}
 
@@ -126,11 +147,12 @@ class WeChatLoginHooks {
 		$config = $services->get( 'WeChatLogin.Config' );
 
 		$dbType = $updater->getDB()->getType();
+		// Throws on an unknown database type instead of silently feeding
+		// MySQL SQL to another backend.
 		$localPath = self::schemaPath( $dbType );
 
 		if ( !$config->isCentralStore() ) {
-			$updater->addExtensionTable( 'wechatlogin_identity', $localPath );
-			$updater->addExtensionTable( 'wechatlogin_app', $localPath );
+			self::addLocalTables( $updater, $localPath );
 			return;
 		}
 
@@ -142,25 +164,32 @@ class WeChatLoginHooks {
 				'WeChatLogin store is set to central, but CentralAuth is not installed; '
 				. 'creating local tables instead.'
 			);
-			$updater->addExtensionTable( 'wechatlogin_identity', $localPath );
-			$updater->addExtensionTable( 'wechatlogin_app', $localPath );
+			self::addLocalTables( $updater, $localPath );
 			return;
 		}
 
-		$centralType = $dbType;
 		try {
 			$centralType = $services->getDBLoadBalancerFactory()
 				->getPrimaryDatabase( 'virtual-centralauth' )
 				->getType();
+			$centralPath = self::schemaPath( $centralType );
 		} catch ( \Throwable $e ) {
+			// Never guess the central database type: applying the local
+			// backend's SQL to a different central backend would fail or,
+			// worse, half-apply. Skip and let the administrator fix the
+			// connection, then re-run update.php.
 			LoggerFactory::getInstance( 'WeChatLogin' )->warning(
 				'WeChatLogin could not determine the CentralAuth database type; '
-				. 'falling back to the local database type.',
-				[ 'exception' => $e ]
+				. 'skipping central schema updates instead of guessing.',
+				[ 'exceptionClass' => get_class( $e ) ]
 			);
+			return;
 		}
 
-		$centralPath = self::schemaPath( $centralType );
+		// One registration per table on purpose: the updater checks each
+		// table's existence separately, so a partially-created schema (one
+		// table dropped or a previous run interrupted) is repaired. The SQL
+		// file itself is idempotent (CREATE TABLE IF NOT EXISTS).
 		$updater->addExtensionUpdateOnVirtualDomain( [
 			'virtual-centralauth',
 			'addTable',
@@ -177,10 +206,26 @@ class WeChatLoginHooks {
 		] );
 	}
 
+	private static function addLocalTables(
+		DatabaseUpdater $updater,
+		string $path
+	): void {
+		// See the central branch: per-table registration repairs partial
+		// schemas, and re-running the file is harmless.
+		$updater->addExtensionTable( 'wechatlogin_identity', $path );
+		$updater->addExtensionTable( 'wechatlogin_app', $path );
+	}
+
 	public static function onTitleReadWhitelist( $title, $user, &$whitelisted ): void {
-		if ( $title->getNamespace() === NS_SPECIAL
-			&& str_starts_with( strtolower( $title->getDBkey() ), 'wechatlogin' )
-		) {
+		if ( $title->getNamespace() !== NS_SPECIAL ) {
+			return;
+		}
+		// Exact page (and its subpages) only: a prefix match would also
+		// whitelist unrelated special pages that merely start with the same
+		// letters. The handlers themselves still check login, block and
+		// read rights before showing or changing anything.
+		$name = strtolower( $title->getDBkey() );
+		if ( $name === 'wechatlogin' || str_starts_with( $name, 'wechatlogin/' ) ) {
 			$whitelisted = true;
 		}
 	}
@@ -197,6 +242,7 @@ class WeChatLoginHooks {
 			'wechatlogin-error-network',
 			'wechatlogin-error-invalid-response',
 			'wechatlogin-error-wechat-api',
+			'wechatlogin-error-wechat-config',
 			'wechatlogin-error-unionid-required',
 			'wechatlogin-error-no-account',
 			'wechatlogin-error-account-not-found',
@@ -205,13 +251,17 @@ class WeChatLoginHooks {
 			'wechatlogin-error-username-taken',
 			'wechatlogin-error-username-taken-manual',
 			'wechatlogin-error-username-invalid',
+			'wechatlogin-error-username-empty',
 			'wechatlogin-error-username-race',
 			'wechatlogin-error-create-failed',
-			'wechatlogin-error-username',
+			'wechatlogin-error-attach-failed',
 			'wechatlogin-error-centralauth-missing',
 			'wechatlogin-error-account-conflict',
+			'wechatlogin-error-account-merge-required',
 			'wechatlogin-error-in-progress',
 			'wechatlogin-error-database',
+			'wechatlogin-error-blocked',
+			'wechatlogin-error-restart',
 		] );
 	}
 
@@ -221,19 +271,45 @@ class WeChatLoginHooks {
 			return;
 		}
 
+		// Hide the entry when it could only lead to an error page: no app
+		// configured, or linking disabled. The config service is fetched
+		// directly because this is a static handler (see file header).
+		try {
+			/** @var \MediaWiki\Extension\WeChatLogin\WeChatLoginConfig $config */
+			$config = MediaWikiServices::getInstance()->get( 'WeChatLogin.Config' );
+		} catch ( \Throwable $e ) {
+			LoggerFactory::getInstance( 'WeChatLogin' )->warning(
+				'WeChatLogin could not load its config for the personal menu; '
+				. 'hiding the menu entry.',
+				[ 'exceptionClass' => get_class( $e ) ]
+			);
+			return;
+		}
+		if ( $config->getApps() === [] || !$config->allowLink() ) {
+			return;
+		}
+
 		$links['user-menu']['wechatlogin'] = [
 			'text' => Message::newFromKey( 'wechatlogin-menu-label' )->text(),
 			'href' => SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )->getLocalURL(),
 		];
 	}
 
+	/**
+	 * Schema file for a database type. Unknown types are an explicit error:
+	 * silently substituting the MySQL file would feed wrong SQL to another
+	 * backend during update.php.
+	 */
 	private static function schemaPath( string $dbType ): string {
-		$base = dirname( __DIR__, 2 ) . '/sql/' . $dbType . '/wechatlogin.sql';
-		if ( is_file( $base ) ) {
-			return $base;
+		$path = dirname( __DIR__, 2 ) . '/sql/' . $dbType . '/wechatlogin.sql';
+		if ( !is_file( $path ) ) {
+			throw new \InvalidArgumentException(
+				"WeChatLogin has no schema file for database type '$dbType' "
+				. "(looked for $path). Supported types are mysql, postgres "
+				. 'and sqlite.'
+			);
 		}
-
-		return dirname( __DIR__, 2 ) . '/sql/mysql/wechatlogin.sql';
+		return $path;
 	}
 
 }

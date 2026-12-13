@@ -59,10 +59,10 @@ class WeChatLoginClient {
 		];
 
 		if ( $app['type'] === WeChatLoginConfig::TYPE_QR ) {
+			// qrconnect's lang parameter takes different values from the
+			// userinfo lang and is not part of the documented login URL;
+			// do not send the userinfo language here.
 			$base = self::AUTHORIZE_QR;
-			if ( $app['lang'] !== '' ) {
-				$params['lang'] = $app['lang'];
-			}
 		} else {
 			$base = self::AUTHORIZE_OAUTH;
 		}
@@ -114,28 +114,60 @@ class WeChatLoginClient {
 			] );
 			return StatusValue::newFatal( 'wechatlogin-error-invalid-response' );
 		}
+		if ( strlen( $openId ) > 128 || strlen( $app['appid'] ) > 64 ) {
+			// Longer than the mapping columns; storing it would truncate on
+			// some databases and could collide identities.
+			$this->logger->warning( 'WeChat token response has overlong identifiers', [
+				'appid' => $app['appid'],
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-invalid-response' );
+		}
 
 		$unionId = isset( $json['unionid'] ) && $json['unionid'] !== ''
 			? (string)$json['unionid']
 			: null;
+		if ( $unionId !== null && strlen( $unionId ) > 128 ) {
+			return StatusValue::newFatal( 'wechatlogin-error-invalid-response' );
+		}
 
 		$nickname = '';
-		$avatarUrl = '';
+		$unionIdMayBeMissing = false;
 		if ( $app['scope'] !== 'snsapi_base' ) {
 			$profile = $this->fetchUserInfo( $appKey, $accessToken, $openId );
 			if ( $profile->isOK() ) {
 				$data = $profile->getValue();
-				$nickname = (string)( $data['nickname'] ?? '' );
-				$avatarUrl = (string)( $data['headimgurl'] ?? '' );
-				if ( $unionId === null && isset( $data['unionid'] ) && $data['unionid'] !== '' ) {
-					$unionId = (string)$data['unionid'];
+				if ( (string)( $data['openid'] ?? '' ) !== $openId ) {
+					// Profile for a different openid than the token proved:
+					// trust neither its nickname nor its unionid.
+					$this->logger->warning( 'WeChat userinfo openid mismatch; ignoring profile', [
+						'appid' => $app['appid'],
+					] );
+					$unionIdMayBeMissing = $unionId === null;
+				} else {
+					$nickname = (string)( $data['nickname'] ?? '' );
+					$profileUnionId = isset( $data['unionid'] ) && $data['unionid'] !== ''
+						? (string)$data['unionid']
+						: null;
+					if ( $profileUnionId !== null && strlen( $profileUnionId ) <= 128 ) {
+						if ( $unionId === null ) {
+							$unionId = $profileUnionId;
+						} elseif ( $unionId !== $profileUnionId ) {
+							$this->logger->warning(
+								'WeChat token/userinfo unionid mismatch; keeping token unionid',
+								[ 'appid' => $app['appid'] ]
+							);
+						}
+					}
 				}
 			} else {
-				// A profile failure should not make a valid OAuth login fail:
-				// the authorization already proved control of the account.
+				// A profile failure should not block logging into an account
+				// already found by openid, but the unionid may exist and be
+				// temporarily unknown. Flag it so account creation/linking
+				// fails closed instead of splitting the identity.
+				$unionIdMayBeMissing = $unionId === null;
 				$this->logger->warning( 'WeChat userinfo request failed; continuing with token identity', [
 					'appid' => $app['appid'],
-					'error' => WeChatLoginStatus::message( $profile )->text(),
+					'error' => WeChatLoginStatus::message( $profile )->getKey(),
 				] );
 			}
 		}
@@ -152,15 +184,17 @@ class WeChatLoginClient {
 			$openId,
 			$unionId,
 			$nickname,
-			$avatarUrl,
-			$app['lang']
+			// Avatar URLs are not stored or displayed; do not carry them.
+			'',
+			$app['lang'],
+			$unionIdMayBeMissing
 		) );
 	}
 
 	/**
 	 * @return StatusValue value is an array shaped like WeChat's userinfo API
 	 */
-	public function fetchUserInfo( string $appKey, string $accessToken, string $openId ): StatusValue {
+	private function fetchUserInfo( string $appKey, string $accessToken, string $openId ): StatusValue {
 		$app = $this->config->getApp( $appKey );
 		if ( $app === null ) {
 			return StatusValue::newFatal( 'wechatlogin-error-invalid-config' );
@@ -240,7 +274,7 @@ class WeChatLoginClient {
 
 	private function redactSecrets( string $message ): string {
 		$message = preg_replace(
-			'/([?&](?:secret|code|access_token|refresh_token)=)[^&\s]*/i',
+			'/([?&](?:secret|code|access_token|refresh_token|openid|unionid)=)[^&\s]*/i',
 			'$1***',
 			$message
 		);
@@ -257,10 +291,23 @@ class WeChatLoginClient {
 
 		$code = (int)$json['errcode'];
 		$message = (string)( $json['errmsg'] ?? '' );
+		// errmsg is remote-controlled text headed for the log: strip
+		// control characters and cap the length.
+		$message = substr( preg_replace( '/[\x00-\x1F\x7F]/', ' ', $message ) ?? '', 0, 200 );
 		$this->logger->warning( 'WeChat API returned an error', $context + [
 			'errcode' => $code,
 			'errmsg' => $message,
 		] );
+
+		// Configuration-class errors will never succeed on retry; do not
+		// tell the user to try again. 40013 invalid appid, 40125 invalid
+		// secret, 40164 IP not whitelisted, 48001 scope not authorised,
+		// 50001 user not authorised for the API.
+		if ( in_array( $code, [ 40013, 40125, 40164, 48001, 50001 ], true ) ) {
+			return StatusValue::newFatal(
+				new Message( 'wechatlogin-error-wechat-config', [ $code ] )
+			);
+		}
 
 		return StatusValue::newFatal(
 			new Message( 'wechatlogin-error-wechat-api', [ $code ] )

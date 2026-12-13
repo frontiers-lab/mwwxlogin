@@ -85,7 +85,7 @@ class WeChatLoginStore {
 		} catch ( \Throwable $e ) {
 			$this->logger->warning(
 				'WeChatLogin store error in getIdentityRecordById',
-				[ 'exception' => $e ]
+				[ 'exceptionClass' => get_class( $e ) ]
 			);
 			return null;
 		}
@@ -95,11 +95,29 @@ class WeChatLoginStore {
 	 * Make sure an app row exists for an identity that was found by unionid.
 	 */
 	public function rememberApp( int $identityId, WeChatLoginIdentity $identity ): StatusValue {
+		$invalid = $this->validateIdentityLengths( $identity );
+		if ( $invalid !== null ) {
+			return $invalid;
+		}
 		try {
 			$db = $this->getWriteDb();
 			$now = $db->timestamp();
 
 			$db->startAtomic( __METHOD__, IDatabase::ATOMIC_CANCELABLE );
+
+			// Backfill a unionid that only appeared after the account was
+			// created (apps bound to an Open Platform account later).
+			// Without this the same person keeps one account per app
+			// forever, and a later unionid-first lookup hits the other
+			// identity and fails as already-linked.
+			if ( $identity->unionId !== null && $identity->unionId !== '' ) {
+				$backfill = $this->backfillUnionId( $db, $identityId, $identity->unionId, $now );
+				if ( !$backfill->isOK() ) {
+					$db->cancelAtomic( __METHOD__ );
+					return $backfill;
+				}
+			}
+
 			$appRow = $this->loadAppRow( $db, $identity->appId, $identity->openId );
 			if ( $appRow !== null && (int)$appRow->wla_identity_id !== $identityId ) {
 				$db->cancelAtomic( __METHOD__ );
@@ -120,7 +138,7 @@ class WeChatLoginStore {
 			if ( isset( $db ) ) {
 				$this->cancelQuietly( $db, __METHOD__ );
 			}
-			$this->logger->error( 'WeChatLogin store error in rememberApp', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin store error in rememberApp', [ 'exceptionClass' => get_class( $e ) ] );
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
 		}
 	}
@@ -138,7 +156,21 @@ class WeChatLoginStore {
 	 * ]
 	 */
 	public function reserveIdentity( WeChatLoginIdentity $identity, string $username ): StatusValue {
-		$db = $this->getWriteDb();
+		$invalid = $this->validateIdentityLengths( $identity );
+		if ( $invalid !== null ) {
+			return $invalid;
+		}
+		if ( strlen( $username ) > 255 ) {
+			return StatusValue::newFatal( 'wechatlogin-error-invalid-response' );
+		}
+		try {
+			$db = $this->getWriteDb();
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin store error in reserveIdentity', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
 		$unionId = ( $identity->unionId !== null && $identity->unionId !== '' ) ? $identity->unionId : null;
 		$now = $db->timestamp();
 
@@ -155,26 +187,15 @@ class WeChatLoginStore {
 							return StatusValue::newFatal( 'wechatlogin-error-already-linked' );
 						}
 						if ( $record->unionId === null ) {
-							$existingIdentity = $this->loadIdentityRowByUnionId( $db, $unionId );
-							if ( $existingIdentity && (int)$existingIdentity->wli_id !== $identityId ) {
+							$backfill = $this->backfillUnionId( $db, $identityId, $unionId, $now );
+							if ( !$backfill->isOK() ) {
 								$db->cancelAtomic( __METHOD__ );
-								return StatusValue::newFatal( 'wechatlogin-error-already-linked' );
+								return $backfill;
 							}
-							if ( !$existingIdentity ) {
-								$db->newUpdateQueryBuilder()
-									->update( self::IDENTITY_TABLE )
-									->set( [
-										'wli_unionid' => $unionId,
-										'wli_updated' => $now,
-									] )
-									->where( [ 'wli_id' => $identityId ] )
-									->caller( __METHOD__ )
-									->execute();
-								$record = $this->loadRecord( $identityId, $db );
-								if ( $record === null ) {
-									$db->cancelAtomic( __METHOD__ );
-									return StatusValue::newFatal( 'wechatlogin-error-database' );
-								}
+							$record = $this->loadRecord( $identityId, $db );
+							if ( $record === null ) {
+								$db->cancelAtomic( __METHOD__ );
+								return StatusValue::newFatal( 'wechatlogin-error-database' );
 							}
 						}
 					}
@@ -300,7 +321,7 @@ class WeChatLoginStore {
 			] );
 		} catch ( \Throwable $e ) {
 			$this->cancelQuietly( $db, __METHOD__ );
-			$this->logger->error( 'WeChatLogin store error in reserveIdentity', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin store error in reserveIdentity', [ 'exceptionClass' => get_class( $e ) ] );
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
 		}
 	}
@@ -312,7 +333,14 @@ class WeChatLoginStore {
 		if ( $userId <= 0 && $globalId <= 0 ) {
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
 		}
-		$db = $this->getWriteDb();
+		try {
+			$db = $this->getWriteDb();
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin store error in attachIdentity', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
 		$now = $db->timestamp();
 
 		$db->startAtomic( __METHOD__, IDatabase::ATOMIC_CANCELABLE );
@@ -364,7 +392,7 @@ class WeChatLoginStore {
 			return StatusValue::newGood();
 		} catch ( \Throwable $e ) {
 			$this->cancelQuietly( $db, __METHOD__ );
-			$this->logger->error( 'WeChatLogin store error in attachIdentity', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin store error in attachIdentity', [ 'exceptionClass' => get_class( $e ) ] );
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
 		}
 	}
@@ -401,6 +429,13 @@ class WeChatLoginStore {
 
 		$attach = $this->attachIdentity( $identityId, $userId, $globalId, $username );
 		if ( !$attach->isOK() ) {
+			// Do not leave an unlinked reservation behind: it would block
+			// this identity's login as "in progress" and then be reused
+			// with a different name. Only reservations that were unlinked
+			// before this call are removed (deleteReservation re-checks).
+			if ( !( $record instanceof WeChatLoginRecord && $record->isLinked() ) ) {
+				$this->deleteReservation( $identityId );
+			}
 			return $attach;
 		}
 
@@ -411,7 +446,14 @@ class WeChatLoginStore {
 	 * Change the username stored on a still-unlinked reservation.
 	 */
 	public function setReservationUsername( int $identityId, string $username ): StatusValue {
-		$db = $this->getWriteDb();
+		try {
+			$db = $this->getWriteDb();
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin store error in setReservationUsername', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
 		$db->newUpdateQueryBuilder()
 			->update( self::IDENTITY_TABLE )
 			->set( [
@@ -451,7 +493,7 @@ class WeChatLoginStore {
 			// Best-effort: a stale display name must not block login.
 			$this->logger->warning( 'WeChatLogin: could not update stored username', [
 				'identityId' => $identityId,
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 		}
 	}
@@ -463,31 +505,42 @@ class WeChatLoginStore {
 		try {
 			$db = $this->getWriteDb();
 			$db->startAtomic( __METHOD__, IDatabase::ATOMIC_CANCELABLE );
-			$row = $db->newSelectQueryBuilder()
+			$qb = $db->newSelectQueryBuilder()
 				->select( [ 'wli_user_id', 'wli_global_id' ] )
 				->from( self::IDENTITY_TABLE )
-				->where( [ 'wli_id' => $identityId ] )
-				->caller( __METHOD__ )
-				->fetchRow();
+				->where( [ 'wli_id' => $identityId ] );
+			if ( $db->getType() !== 'sqlite' ) {
+				$qb->forUpdate();
+			}
+			$row = $qb->caller( __METHOD__ )->fetchRow();
 
 			if ( $row && (int)$row->wli_user_id === 0 && (int)$row->wli_global_id === 0 ) {
-				$db->newDeleteQueryBuilder()
-					->deleteFrom( self::APP_TABLE )
-					->where( [ 'wla_identity_id' => $identityId ] )
-					->caller( __METHOD__ )
-					->execute();
+				// The owner conditions are repeated on the DELETE itself so a
+				// concurrent attach between the check and the delete cannot
+				// lose a live mapping.
 				$db->newDeleteQueryBuilder()
 					->deleteFrom( self::IDENTITY_TABLE )
-					->where( [ 'wli_id' => $identityId ] )
+					->where( [
+						'wli_id' => $identityId,
+						'wli_user_id' => 0,
+						'wli_global_id' => 0,
+					] )
 					->caller( __METHOD__ )
 					->execute();
+				if ( $db->affectedRows() > 0 ) {
+					$db->newDeleteQueryBuilder()
+						->deleteFrom( self::APP_TABLE )
+						->where( [ 'wla_identity_id' => $identityId ] )
+						->caller( __METHOD__ )
+						->execute();
+				}
 			}
 			$db->endAtomic( __METHOD__ );
 		} catch ( \Throwable $e ) {
 			if ( isset( $db ) ) {
 				$this->cancelQuietly( $db, __METHOD__ );
 			}
-			$this->logger->error( 'WeChatLogin store error in deleteReservation', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin store error in deleteReservation', [ 'exceptionClass' => get_class( $e ) ] );
 		}
 	}
 
@@ -537,7 +590,14 @@ class WeChatLoginStore {
 		if ( $userId <= 0 && $globalId <= 0 ) {
 			return StatusValue::newFatal( 'wechatlogin-error-not-owner' );
 		}
-		$db = $this->getWriteDb();
+		try {
+			$db = $this->getWriteDb();
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin store error in unlink', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
 		$db->startAtomic( __METHOD__, IDatabase::ATOMIC_CANCELABLE );
 		try {
 			$qb = $db->newSelectQueryBuilder()
@@ -577,8 +637,188 @@ class WeChatLoginStore {
 			return StatusValue::newGood();
 		} catch ( \Throwable $e ) {
 			$this->cancelQuietly( $db, __METHOD__ );
-			$this->logger->error( 'WeChatLogin store error in unlink', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin store error in unlink', [ 'exceptionClass' => get_class( $e ) ] );
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
+	}
+
+	/**
+	 * Write a newly learned unionid onto an identity row that has none.
+	 * Caller must hold the atomic section. If another identity already owns
+	 * the unionid, that is a merge conflict for an administrator, not
+	 * something to resolve silently during login.
+	 */
+	private function backfillUnionId(
+		IDatabase $db,
+		int $identityId,
+		string $unionId,
+		$now
+	): StatusValue {
+		$existing = $this->loadIdentityRowByUnionId( $db, $unionId );
+		if ( $existing && (int)$existing->wli_id !== $identityId ) {
+			$this->logger->warning(
+				'WeChatLogin: unionid belongs to another identity; merge required',
+				[ 'identityId' => $identityId, 'otherIdentityId' => (int)$existing->wli_id ]
+			);
+			return StatusValue::newFatal( 'wechatlogin-error-already-linked' );
+		}
+		if ( !$existing ) {
+			$db->newUpdateQueryBuilder()
+				->update( self::IDENTITY_TABLE )
+				->set( [
+					'wli_unionid' => $unionId,
+					'wli_updated' => $now,
+				] )
+				->where( [
+					'wli_id' => $identityId,
+					'wli_unionid' => null,
+				] )
+				->caller( __METHOD__ )
+				->execute();
+		}
+		return StatusValue::newGood();
+	}
+
+	/**
+	 * Identifiers longer than the mapping columns must never be stored:
+	 * MySQL would truncate (collision risk) while other backends accept
+	 * them, so behaviour would diverge by database.
+	 */
+	private function validateIdentityLengths( WeChatLoginIdentity $identity ): ?StatusValue {
+		if ( strlen( $identity->appId ) > 64
+			|| strlen( $identity->openId ) > 128
+			|| ( $identity->unionId !== null && strlen( $identity->unionId ) > 128 )
+		) {
+			return StatusValue::newFatal( 'wechatlogin-error-invalid-response' );
+		}
+		return null;
+	}
+
+	/**
+	 * Merge identity $fromId into $toId (administrator maintenance only).
+	 *
+	 * App rows move to the target; if both identities have a row for the
+	 * same appid that is a conflict and nothing is changed. The unionid is
+	 * kept from whichever side has one. The source identity row is deleted.
+	 * Owner ids are not touched: the caller decides which account survives
+	 * by choosing the target.
+	 *
+	 * @return StatusValue value: [ movedApps => int ]
+	 */
+	public function mergeIdentities( int $fromId, int $toId ): StatusValue {
+		if ( $fromId <= 0 || $toId <= 0 || $fromId === $toId ) {
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
+		try {
+			$db = $this->getWriteDb();
+		} catch ( \Throwable $e ) {
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
+		$now = $db->timestamp();
+		$db->startAtomic( __METHOD__, IDatabase::ATOMIC_CANCELABLE );
+		try {
+			$from = $this->loadRecord( $fromId, $db );
+			$to = $this->loadRecord( $toId, $db );
+			if ( $from === null || $to === null ) {
+				$db->cancelAtomic( __METHOD__ );
+				return StatusValue::newFatal( 'wechatlogin-error-not-found' );
+			}
+			foreach ( array_keys( $from->apps ) as $appId ) {
+				if ( isset( $to->apps[$appId] ) ) {
+					$db->cancelAtomic( __METHOD__ );
+					return StatusValue::newFatal( 'wechatlogin-error-already-linked' );
+				}
+			}
+			if ( $from->unionId !== null && $to->unionId !== null
+				&& $from->unionId !== $to->unionId
+			) {
+				$db->cancelAtomic( __METHOD__ );
+				return StatusValue::newFatal( 'wechatlogin-error-already-linked' );
+			}
+
+			$db->newUpdateQueryBuilder()
+				->update( self::APP_TABLE )
+				->set( [ 'wla_identity_id' => $toId, 'wla_updated' => $now ] )
+				->where( [ 'wla_identity_id' => $fromId ] )
+				->caller( __METHOD__ )
+				->execute();
+			$moved = $db->affectedRows();
+
+			if ( $to->unionId === null && $from->unionId !== null ) {
+				// Clear the source first so the unique index never sees the
+				// unionid on two rows.
+				$db->newUpdateQueryBuilder()
+					->update( self::IDENTITY_TABLE )
+					->set( [ 'wli_unionid' => null ] )
+					->where( [ 'wli_id' => $fromId ] )
+					->caller( __METHOD__ )
+					->execute();
+				$db->newUpdateQueryBuilder()
+					->update( self::IDENTITY_TABLE )
+					->set( [ 'wli_unionid' => $from->unionId, 'wli_updated' => $now ] )
+					->where( [ 'wli_id' => $toId ] )
+					->caller( __METHOD__ )
+					->execute();
+			}
+
+			$db->newDeleteQueryBuilder()
+				->deleteFrom( self::IDENTITY_TABLE )
+				->where( [ 'wli_id' => $fromId ] )
+				->caller( __METHOD__ )
+				->execute();
+
+			$db->endAtomic( __METHOD__ );
+			$this->logger->info( 'WeChatLogin: merged identities', [
+				'fromIdentityId' => $fromId,
+				'toIdentityId' => $toId,
+				'movedApps' => $moved,
+			] );
+			return StatusValue::newGood( [ 'movedApps' => $moved ] );
+		} catch ( \Throwable $e ) {
+			$this->cancelQuietly( $db, __METHOD__ );
+			$this->logger->error( 'WeChatLogin store error in mergeIdentities', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
+	}
+
+	/**
+	 * Delete unlinked reservations older than $maxAgeSeconds
+	 * (administrator maintenance only).
+	 *
+	 * @return int number of identity rows deleted, or -1 on failure
+	 */
+	public function deleteStaleReservations( int $maxAgeSeconds, bool $dryRun = false ): int {
+		try {
+			$db = $this->getWriteDb();
+			$cutoff = $db->timestamp( time() - max( 3600, $maxAgeSeconds ) );
+			$rows = $db->newSelectQueryBuilder()
+				->select( [ 'wli_id' ] )
+				->from( self::IDENTITY_TABLE )
+				->where( [
+					'wli_user_id' => 0,
+					'wli_global_id' => 0,
+					$db->expr( 'wli_updated', '<', $cutoff ),
+				] )
+				->caller( __METHOD__ )
+				->fetchResultSet();
+			$ids = [];
+			foreach ( $rows as $row ) {
+				$ids[] = (int)$row->wli_id;
+			}
+			if ( $dryRun ) {
+				return count( $ids );
+			}
+			foreach ( $ids as $id ) {
+				$this->deleteReservation( $id );
+			}
+			return count( $ids );
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin store error in deleteStaleReservations', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return -1;
 		}
 	}
 
@@ -652,11 +892,12 @@ class WeChatLoginStore {
 		);
 	}
 
+	/** @param string $now DB timestamp */
 	private function insertAppIgnore(
 		IDatabase $db,
 		int $identityId,
 		WeChatLoginIdentity $identity,
-		$now
+		string $now
 	): void {
 		$db->newInsertQueryBuilder()
 			->insertInto( self::APP_TABLE )
@@ -673,11 +914,12 @@ class WeChatLoginStore {
 			->execute();
 	}
 
+	/** @param string $now DB timestamp */
 	private function upsertAppRow(
 		IDatabase $db,
 		int $identityId,
 		WeChatLoginIdentity $identity,
-		$now,
+		string $now,
 		?object $appRow
 	): void {
 		if ( $appRow === null ) {

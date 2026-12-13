@@ -19,7 +19,8 @@ return [
 	'WeChatLogin.Config' => static function ( MediaWikiServices $services ): WeChatLoginConfig {
 		return new WeChatLoginConfig(
 			$services->getMainConfig(),
-			$services->getExtensionRegistry()->isLoaded( 'CentralAuth' )
+			$services->getExtensionRegistry()->isLoaded( 'CentralAuth' ),
+			$services->get( 'WeChatLogin.Logger' )
 		);
 	},
 

@@ -107,6 +107,16 @@ class WeChatLoginAccountManager {
 	 * @return StatusValue value: [ username => string, identityId => int, isNew => bool ]
 	 */
 	public function prepareNewAccount( WeChatLoginIdentity $identity ): StatusValue {
+		if ( !$this->hasUsableSecretKey() ) {
+			// Generated names are only unpredictable while the HMAC key is a
+			// real secret. With no $wgSecretKey they could be pre-registered,
+			// so fail closed instead of minting predictable names. Manual
+			// mode does not use generated names and is unaffected.
+			$this->logger->error(
+				'WeChatLogin: $wgSecretKey is empty; refusing to generate a username'
+			);
+			return StatusValue::newFatal( 'wechatlogin-error-invalid-config' );
+		}
 		$username = $this->generateUsername( $identity );
 
 		if ( !$this->isUsernameAvailable( $username, $this->shouldCheckCentral() ) ) {
@@ -153,6 +163,11 @@ class WeChatLoginAccountManager {
 	public function validateChosenUsername( string $raw ): StatusValue {
 		$raw = trim( $raw );
 		if ( $raw === '' ) {
+			return StatusValue::newFatal( 'wechatlogin-error-username-empty' );
+		}
+		if ( strlen( $raw ) > 235 ) {
+			// isCreatable() enforces the same 235-byte limit; report it as a
+			// format problem rather than a generic rejection.
 			return StatusValue::newFatal( 'wechatlogin-error-username-invalid' );
 		}
 
@@ -187,7 +202,15 @@ class WeChatLoginAccountManager {
 		}
 
 		$validated = $this->validateChosenUsername( $nickname );
-		return $validated->isOK() ? (string)$validated->getValue() : '';
+		if ( !$validated->isOK() ) {
+			return '';
+		}
+		$canonical = (string)$validated->getValue();
+		// Do not prefill a name that is already taken: the first submit
+		// would be guaranteed to fail.
+		return $this->isUsernameAvailable( $canonical, $this->shouldCheckCentral() )
+			? $canonical
+			: '';
 	}
 
 	/**
@@ -263,9 +286,16 @@ class WeChatLoginAccountManager {
 			if ( $centralUser === null || !$centralUser->exists() ) {
 				return StatusValue::newFatal( 'wechatlogin-error-account-not-found' );
 			}
-			if ( $centralUser->isLocked()
-				|| ( method_exists( $centralUser, 'isSuppressed' ) && $centralUser->isSuppressed() )
-			) {
+			if ( $record->globalId > 0 && (int)$centralUser->getId() !== $record->globalId ) {
+				// The name was resolved from the global id, so a mismatch
+				// means the account was renamed/deleted and the name now
+				// belongs to someone else. Never log into it.
+				$this->logger->warning( 'WeChatLogin: global id mismatch on login', [
+					'identityId' => $record->identityId,
+				] );
+				return StatusValue::newFatal( 'wechatlogin-error-account-not-found' );
+			}
+			if ( $this->isCentralLocked( $centralUser ) ) {
 				return StatusValue::newFatal( 'wechatlogin-error-account-locked' );
 			}
 			if ( $centralUser->canAuthenticate() !== true ) {
@@ -353,9 +383,7 @@ class WeChatLoginAccountManager {
 					$createdHere = true;
 				}
 
-				if ( $centralUser->isLocked()
-					|| ( method_exists( $centralUser, 'isSuppressed' ) && $centralUser->isSuppressed() )
-				) {
+				if ( $this->isCentralLocked( $centralUser ) ) {
 					return StatusValue::newFatal( 'wechatlogin-error-account-locked' );
 				}
 
@@ -387,7 +415,11 @@ class WeChatLoginAccountManager {
 					if ( !$isOwnGlobal ) {
 						return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
 					}
-					$this->attachAndName( $centralUser );
+					if ( !$this->attachAndName( $centralUser ) ) {
+						// Do not write the mapping for an attach that did not
+						// happen; the caller must see the failure.
+						return StatusValue::newFatal( 'wechatlogin-error-database' );
+					}
 				}
 			}
 
@@ -399,36 +431,50 @@ class WeChatLoginAccountManager {
 			$this->logger->error( 'WeChatLogin: attachCreatedUser failed', [
 				'user' => $user->getName(),
 				'identityId' => $identityId,
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			return StatusValue::newFatal( 'wechatlogin-error-database' );
 		}
 	}
 
-	/**
-	 * Ensure a user who logged in through WeChat is attached locally.
-	 * CentralAuth normally does this in its autoCreatedAccount hook; this is a
-	 * belt-and-braces check for pre-existing global accounts.
-	 */
-	public function ensureLocalAttached( User $user ): void {
-		if ( !$this->config->isCentralStore() ) {
-			return;
-		}
 
-		try {
-			$centralUser = $this->centralUserByName( $user->getName() );
-			if ( $centralUser === null || !$centralUser->exists() ) {
-				return;
-			}
-			if ( !$centralUser->isAttached() ) {
-				$this->attachAndName( $centralUser );
-			}
-		} catch ( \Throwable $e ) {
-			$this->logger->warning( 'WeChatLogin: could not verify CentralAuth attachment', [
-				'user' => $user->getName(),
-				'exception' => $e,
-			] );
+	/**
+	 * Resolve the CentralAuth account for a local user, requiring that the
+	 * local account is actually attached to it.
+	 *
+	 * An unattached same-name local account is a different person until
+	 * Special:MergeAccount says otherwise; it must not see, link or unlink
+	 * the global account's WeChat identities (invariant 4).
+	 *
+	 * @return StatusValue value: CentralAuthUser object
+	 */
+	private function attachedCentralUser( User $user ): StatusValue {
+		$centralUser = $this->centralUserByName( $user->getName() );
+		if ( $centralUser === null ) {
+			return StatusValue::newFatal( 'wechatlogin-error-centralauth-missing' );
 		}
+		if ( !$centralUser->exists() ) {
+			return StatusValue::newFatal( 'wechatlogin-error-account-merge-required' );
+		}
+		if ( $this->isCentralLocked( $centralUser ) ) {
+			return StatusValue::newFatal( 'wechatlogin-error-account-locked' );
+		}
+		if ( !$centralUser->isAttached() ) {
+			return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
+		}
+		if ( method_exists( $centralUser, 'getLocalId' ) ) {
+			$localId = $centralUser->getLocalId(
+				WikiMap::getCurrentWikiId(),
+				IDBAccessObject::READ_LATEST
+			);
+			if ( $localId === null || (int)$localId !== (int)$user->getId() ) {
+				return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
+			}
+		}
+		if ( (int)$centralUser->getId() <= 0 ) {
+			return StatusValue::newFatal( 'wechatlogin-error-database' );
+		}
+		return StatusValue::newGood( $centralUser );
 	}
 
 	/**
@@ -438,51 +484,26 @@ class WeChatLoginAccountManager {
 		if ( !$user->isRegistered() || $user->isTemp() ) {
 			return StatusValue::newFatal( 'wechatlogin-error-account-not-found' );
 		}
+		if ( $identity->unionIdMayBeMissing ) {
+			// The unionid may exist but userinfo failed transiently. Linking
+			// now would create a second identity row for the same person.
+			return StatusValue::newFatal( 'wechatlogin-error-network' );
+		}
 
 		$userId = 0;
 		$globalId = 0;
 
 		if ( $this->config->isCentralStore() ) {
-			$centralUser = $this->centralUserByName( $user->getName() );
-			if ( $centralUser === null ) {
-				return StatusValue::newFatal( 'wechatlogin-error-centralauth-missing' );
+			// Do not create the global account here. A pre-existing local
+			// account may have a password; creating a global account with
+			// no usable password would silently remove that login method.
+			// Special:MergeAccount is the safe path (merge-required), and
+			// an unattached same-name global account is a conflict.
+			$attached = $this->attachedCentralUser( $user );
+			if ( !$attached->isOK() ) {
+				return $attached;
 			}
-
-			if ( !$centralUser->exists() ) {
-				// Do not create the global account here. A pre-existing local
-				// account may have a password; creating a global account with
-				// no usable password would silently remove that login method.
-				// Special:MergeAccount is the safe path.
-				return StatusValue::newFatal( 'wechatlogin-error-account-merge-required' );
-			}
-
-			if ( $centralUser->isLocked()
-				|| ( method_exists( $centralUser, 'isSuppressed' ) && $centralUser->isSuppressed() )
-			) {
-				return StatusValue::newFatal( 'wechatlogin-error-account-locked' );
-			}
-
-			if ( !$centralUser->isAttached() ) {
-				// The global account exists but this local account is not
-				// attached. Attaching it here could hand one person's global
-				// account to another; require Special:MergeAccount.
-				return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
-			}
-
-			if ( method_exists( $centralUser, 'getLocalId' ) ) {
-				$localId = $centralUser->getLocalId(
-					WikiMap::getCurrentWikiId(),
-					IDBAccessObject::READ_LATEST
-				);
-				if ( $localId === null || (int)$localId !== (int)$user->getId() ) {
-					return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
-				}
-			}
-
-			$globalId = (int)$centralUser->getId();
-			if ( $globalId <= 0 ) {
-				return StatusValue::newFatal( 'wechatlogin-error-database' );
-			}
+			$globalId = (int)$attached->getValue()->getId();
 		} else {
 			$userId = (int)$user->getId();
 		}
@@ -499,11 +520,11 @@ class WeChatLoginAccountManager {
 		}
 
 		if ( $this->config->isCentralStore() ) {
-			$centralUser = $this->centralUserByName( $user->getName() );
-			if ( $centralUser === null || !$centralUser->exists() ) {
+			$attached = $this->attachedCentralUser( $user );
+			if ( !$attached->isOK() ) {
 				return [];
 			}
-			return $this->store->listLinks( 0, (int)$centralUser->getId() );
+			return $this->store->listLinks( 0, (int)$attached->getValue()->getId() );
 		}
 
 		return $this->store->listLinks( (int)$user->getId(), 0 );
@@ -515,14 +536,55 @@ class WeChatLoginAccountManager {
 		}
 
 		if ( $this->config->isCentralStore() ) {
-			$centralUser = $this->centralUserByName( $user->getName() );
-			if ( $centralUser === null || !$centralUser->exists() ) {
-				return StatusValue::newFatal( 'wechatlogin-error-account-not-found' );
+			$attached = $this->attachedCentralUser( $user );
+			if ( !$attached->isOK() ) {
+				return $attached;
 			}
-			return $this->store->unlink( $identityId, 0, (int)$centralUser->getId() );
+			return $this->store->unlink( $identityId, 0, (int)$attached->getValue()->getId() );
 		}
 
 		return $this->store->unlink( $identityId, (int)$user->getId(), 0 );
+	}
+
+	/**
+	 * Whether an account with this name exists locally or (when CentralAuth
+	 * is loaded) globally. Used to detect a reservation whose account was
+	 * created but whose mapping attach failed.
+	 */
+	public function usernameAccountExists( string $username ): bool {
+		if ( $username === '' ) {
+			return false;
+		}
+		$identity = $this->userIdentityLookup->getUserIdentityByName(
+			$username,
+			IDBAccessObject::READ_LATEST
+		);
+		if ( $identity !== null && $identity->isRegistered() ) {
+			return true;
+		}
+		if ( $this->shouldCheckCentral() ) {
+			$centralUser = $this->centralUserByName( $username );
+			return $centralUser !== null && $centralUser->exists();
+		}
+		return false;
+	}
+
+	/**
+	 * Clean a WeChat nickname for use as a real name: no tags, control or
+	 * bidi-override characters that could impersonate another display name.
+	 */
+	public function cleanRealName( string $nickname ): string {
+		$clean = $this->sanitizeNickname( $nickname );
+		return mb_strcut( $clean, 0, 255, 'UTF-8' );
+	}
+
+	private function isCentralLocked( object $centralUser ): bool {
+		return $centralUser->isLocked()
+			|| ( method_exists( $centralUser, 'isSuppressed' ) && $centralUser->isSuppressed() );
+	}
+
+	private function hasUsableSecretKey(): bool {
+		return $this->config->hasSecretKey();
 	}
 
 	private function createGlobalAccount( string $username, string $email = '' ): StatusValue {
@@ -550,7 +612,8 @@ class WeChatLoginAccountManager {
 		return StatusValue::newGood( (int)$centralUser->getId() );
 	}
 
-	private function scheduleCreationJobs( $centralUser ): void {
+	/** @param object $centralUser CentralAuthUser (optional dependency) */
+	private function scheduleCreationJobs( object $centralUser ): void {
 		try {
 			$services = MediaWikiServices::getInstance();
 			if ( !$services->hasService( 'CentralAuth.CentralAuthUtilityService' ) ) {
@@ -564,7 +627,7 @@ class WeChatLoginAccountManager {
 			// Missing local accounts are also created on first visit; a job
 			// scheduling failure must not fail the login.
 			$this->logger->warning( 'WeChatLogin: could not schedule CentralAuth creation jobs', [
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 		}
 	}
@@ -595,7 +658,7 @@ class WeChatLoginAccountManager {
 					}
 					$this->logger->warning( 'WeChatLogin: could not resolve CentralAuth id', [
 						'globalId' => $globalId,
-						'exception' => $e,
+						'exceptionClass' => get_class( $e ),
 					] );
 				}
 			}
@@ -650,6 +713,11 @@ class WeChatLoginAccountManager {
 	}
 
 	private function identityHash( WeChatLoginIdentity $identity ): string {
+		if ( !$this->config->hasSecretKey() ) {
+			// Defence in depth: prepareNewAccount() already fails closed,
+			// but a generated name must never be derived from an empty key.
+			throw new \RuntimeException( 'WeChatLogin: $wgSecretKey is empty' );
+		}
 		$material = $identity->unionId !== null && $identity->unionId !== ''
 			? 'union:' . $identity->unionId
 			: 'openid:' . $identity->appId . ':' . $identity->openId;
@@ -691,7 +759,7 @@ class WeChatLoginAccountManager {
 		return mb_strcut( $nickname, 0, 180, 'UTF-8' );
 	}
 
-	private function attachAndName( $centralUser ): void {
+	private function attachAndName( object $centralUser ): bool {
 		$wikiId = WikiMap::getCurrentWikiId();
 		try {
 			if ( method_exists( $centralUser, 'attach' ) ) {
@@ -701,8 +769,13 @@ class WeChatLoginAccountManager {
 				$centralUser->addLocalName( $wikiId );
 			}
 		} catch ( \Throwable $e ) {
-			$this->logger->error( 'WeChatLogin: CentralAuth attach failed', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin: CentralAuth attach failed', [
+				'exceptionClass' => get_class( $e ),
+			] );
+			return false;
 		}
+		// attach() does not reliably report failure; verify the end state.
+		return $centralUser->isAttached();
 	}
 
 	private function centralUserByName( string $username ): ?object {
@@ -719,6 +792,10 @@ class WeChatLoginAccountManager {
 			// writes will still fail cleanly.
 			try {
 				if ( method_exists( $class, 'getInstanceByName' ) ) {
+					$this->logger->warning(
+						'WeChatLogin: CentralAuth primary lookup failed, using replica',
+						[ 'username' => $username ]
+					);
 					return $class::getInstanceByName( $username );
 				}
 			} catch ( \Throwable $e2 ) {
@@ -727,7 +804,7 @@ class WeChatLoginAccountManager {
 
 			$this->logger->warning( 'WeChatLogin: CentralAuth user lookup failed', [
 				'username' => $username,
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			return null;
 		}

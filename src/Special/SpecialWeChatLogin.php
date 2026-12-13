@@ -28,6 +28,7 @@ use MediaWiki\Html\Html;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
+use MediaWiki\SpecialPage\SpecialPage;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
 use MediaWiki\Title\Title;
 use Psr\Log\LoggerInterface;
@@ -41,12 +42,19 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 	private WeChatLoginStateManager $stateManager;
 	private LoggerInterface $logger;
 
+	/**
+	 * Which flow is rendering, for failure logging and error-page links.
+	 * One of 'start', 'callback', 'link', 'unlink', 'manage' or ''.
+	 */
+	private string $errorContext = '';
+
 	public function __construct(
 		AuthManager $authManager,
 		WeChatLoginConfig $config,
 		WeChatLoginClient $client,
 		WeChatLoginAccountManager $accounts,
-		WeChatLoginStateManager $stateManager
+		WeChatLoginStateManager $stateManager,
+		?LoggerInterface $logger = null
 	) {
 		parent::__construct( 'WeChatLogin' );
 		$this->authManager = $authManager;
@@ -54,7 +62,9 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		$this->client = $client;
 		$this->accounts = $accounts;
 		$this->stateManager = $stateManager;
-		$this->logger = LoggerFactory::getInstance( 'WeChatLogin' );
+		// Optional so extension.json can inject a logger service later
+		// without changing the constructor signature again.
+		$this->logger = $logger ?? LoggerFactory::getInstance( 'WeChatLogin' );
 	}
 
 	public function getDescription() {
@@ -67,6 +77,7 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			$user = $this->getUser();
 			$action = ( $user->isRegistered() && !$user->isTemp() ) ? 'manage' : 'start';
 		}
+		$this->errorContext = $action;
 
 		try {
 			switch ( $action ) {
@@ -91,7 +102,7 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		} catch ( \Throwable $e ) {
 			$this->logger->error( 'WeChatLogin: unhandled special page error', [
 				'action' => $action,
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			$this->showError( 'wechatlogin-error-workflow' );
 		}
@@ -125,13 +136,13 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			return;
 		}
 
-		$returnTo = $this->getSafeReturnTo(
-			(string)$this->getRequest()->getText( 'returnto', '' )
-		);
+		$returnToTitle = (string)$this->getRequest()->getText( 'returnto', '' );
+		$returnToQuery = (string)$this->getRequest()->getText( 'returntoquery', '' );
+		$returnTo = $this->getSafeReturnTo( $returnToTitle, $returnToQuery );
 
 		$begin = new WeChatBeginAuthenticationRequest(
 			$appKey,
-			$this->getAppLabel( $app ),
+			$this->getAppButtonLabel( $app ),
 			$this->msg( 'wechatlogin-button-help' )
 		);
 
@@ -139,25 +150,32 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			$response = $this->authManager->beginAuthentication( [ $begin ], $returnTo );
 		} catch ( \Throwable $e ) {
 			$this->logger->error( 'WeChatLogin: beginAuthentication failed', [
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			$this->showError( 'wechatlogin-error-workflow' );
 			return;
 		}
 
-		$this->handleAuthResponse( $response, $returnTo );
+		$this->handleAuthResponse( $response, $returnTo, $returnToTitle, $returnToQuery );
 	}
 
-	private function handleAuthResponse( $response, string $returnTo ): void {
+	private function handleAuthResponse(
+		$response,
+		string $returnTo,
+		string $returnToTitle = '',
+		string $returnToQuery = ''
+	): void {
 		switch ( $response->status ) {
 			case \MediaWiki\Auth\AuthenticationResponse::PASS:
-				$this->getOutput()->redirect( $returnTo );
+				$this->getOutput()->redirect( $this->sanitizeLocalUrl( $returnTo ) );
 				return;
 			case \MediaWiki\Auth\AuthenticationResponse::REDIRECT:
 				$this->getOutput()->redirect( (string)$response->redirectTarget );
 				return;
-			case \MediaWiki\Auth\AuthenticationResponse::FAIL:
 			case \MediaWiki\Auth\AuthenticationResponse::RESTART:
+				$this->redirectToLoginWithRestartNotice( $returnToTitle, $returnToQuery );
+				return;
+			case \MediaWiki\Auth\AuthenticationResponse::FAIL:
 			case \MediaWiki\Auth\AuthenticationResponse::UI:
 			default:
 				$message = $response->message instanceof Message
@@ -165,6 +183,29 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 					: $this->msg( 'wechatlogin-error-workflow' );
 				$this->showMessageError( $message );
 		}
+	}
+
+	/**
+	 * RESTART sends the user back to the login form. Carry a notice flag
+	 * (rendered by the BeforePageDisplay hook) so the bounce is explained
+	 * instead of silent, and keep the original return target.
+	 */
+	private function redirectToLoginWithRestartNotice(
+		string $returnToTitle,
+		string $returnToQuery
+	): void {
+		$params = [ 'wechatlogin-notice' => 'restart' ];
+		$title = $this->getSafeReturnTitle( $returnToTitle );
+		if ( $title !== null ) {
+			$params['returnto'] = $title->getPrefixedText();
+			$query = $this->sanitizeQueryString( $returnToQuery );
+			if ( $query !== '' ) {
+				$params['returntoquery'] = $query;
+			}
+		}
+		$this->getOutput()->redirect(
+			SpecialPage::getTitleFor( 'Userlogin' )->getFullURL( $params )
+		);
 	}
 
 	private function handleCallback(): void {
@@ -186,6 +227,7 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 
 		$mode = (string)( $pending['mode'] ?? 'login' );
 		if ( $mode === 'link' ) {
+			$this->errorContext = 'link';
 			$this->handleLinkCallback( $pending, $state, $code, $error );
 			return;
 		}
@@ -202,7 +244,7 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			);
 		} catch ( \Throwable $e ) {
 			$this->logger->error( 'WeChatLogin: continueAuthentication failed', [
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			$this->stateManager->clearCallback( $request );
 			$this->stateManager->consume( $request, $state );
@@ -211,8 +253,9 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		}
 
 		if ( $response->status === \MediaWiki\Auth\AuthenticationResponse::PASS ) {
-			$returnTo = (string)( $pending['returnTo'] ?? '' );
-			$target = $returnTo !== '' ? $returnTo : Title::newMainPage()->getFullURL();
+			// Re-validate the stored return target as a local URL before
+			// redirecting, even though it was sanitised when stored.
+			$target = $this->sanitizeLocalUrl( (string)( $pending['returnTo'] ?? '' ) );
 			$this->getOutput()->redirect( $target );
 			return;
 		}
@@ -228,23 +271,26 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			// user to the normal login UI in "continue" mode and preserve the
 			// original return target across the extra step.
 			$params = [ 'authAction' => AuthManager::ACTION_LOGIN_CONTINUE ];
-			$returnToTitle = (string)( $pending['returnToTitle'] ?? '' );
-			if ( $returnToTitle !== '' ) {
-				$params['returnto'] = $returnToTitle;
-			}
-			$returnToQuery = (string)( $pending['returnToQuery'] ?? '' );
-			if ( $returnToQuery !== '' ) {
-				$params['returntoquery'] = $returnToQuery;
+			$title = $this->getSafeReturnTitle( (string)( $pending['returnToTitle'] ?? '' ) );
+			if ( $title !== null ) {
+				$params['returnto'] = $title->getPrefixedText();
+				$query = $this->sanitizeQueryString(
+					(string)( $pending['returnToQuery'] ?? '' )
+				);
+				if ( $query !== '' ) {
+					$params['returntoquery'] = $query;
+				}
 			}
 			$this->getOutput()->redirect(
-				\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'Userlogin' )->getFullURL( $params )
+				SpecialPage::getTitleFor( 'Userlogin' )->getFullURL( $params )
 			);
 			return;
 		}
 
 		if ( $response->status === \MediaWiki\Auth\AuthenticationResponse::RESTART ) {
-			$this->getOutput()->redirect(
-				\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'Userlogin' )->getFullURL()
+			$this->redirectToLoginWithRestartNotice(
+				(string)( $pending['returnToTitle'] ?? '' ),
+				(string)( $pending['returnToQuery'] ?? '' )
 			);
 			return;
 		}
@@ -269,11 +315,31 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			$this->showError( 'wechatlogin-error-not-logged-in' );
 			return;
 		}
+		if ( !$this->checkAccountCanManageLinks() ) {
+			return;
+		}
+		// Re-check the switches at completion time: linking may have been
+		// disabled (or the shared store lost) while the user was at WeChat.
+		if ( !$this->config->allowLink() ) {
+			$this->showError( 'wechatlogin-error-link-disabled' );
+			return;
+		}
+		if ( $this->isCentralAuthMissing() ) {
+			$this->showError( 'wechatlogin-error-centralauth-missing' );
+			return;
+		}
 
 		if ( $code === '' ) {
-			$this->showError(
-				$error !== '' ? 'wechatlogin-error-denied' : 'wechatlogin-error-missing-code'
-			);
+			// Official-account OAuth returns only the state (no code, no
+			// error parameter) when the user declines, and QR login returns
+			// an error parameter. Either way a valid state with no code
+			// means the authorization was not completed, so report it as a
+			// cancellation rather than a missing code. The login provider
+			// should use the same mapping for consistency.
+			$this->logger->info( 'WeChatLogin: link authorization not completed', [
+				'errorParamPresent' => $error !== '',
+			] );
+			$this->showError( 'wechatlogin-error-denied' );
 			return;
 		}
 		if ( strlen( $code ) > 512 ) {
@@ -303,7 +369,7 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			$link = $this->accounts->linkToUser( $identity, $user );
 		} catch ( \Throwable $e ) {
 			$this->logger->error( 'WeChatLogin: account linking failed', [
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			$this->showError( 'wechatlogin-error-database' );
 			return;
@@ -319,20 +385,36 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			'fingerprint' => $identity->getLogFingerprint(),
 		] );
 
-		$this->getOutput()->redirect(
-			\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
-				->getFullURL( [ 'linked' => 1 ] )
-		);
+		$manageUrl = SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )->getFullURL();
+		$target = $manageUrl;
+		if ( !empty( $pending['returnToExplicit'] ) ) {
+			// Honour an explicit local return target given when linking
+			// started, after re-validating it.
+			$target = $this->sanitizeLocalUrl(
+				(string)( $pending['returnTo'] ?? '' ),
+				$manageUrl
+			);
+		}
+		if ( $target === $manageUrl ) {
+			$target = SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
+				->getFullURL( [ 'linked' => 1 ] );
+		}
+		$this->getOutput()->redirect( $target );
 	}
 
 	private function handleLinkStart(): void {
-		$user = $this->getUser();
-		if ( !$user->isRegistered() || $user->isTemp() ) {
-			$this->showError( 'wechatlogin-error-not-logged-in' );
+		if ( !$this->requireLoggedInUser() ) {
 			return;
 		}
+		$user = $this->getUser();
 		if ( !$this->config->allowLink() ) {
 			$this->showError( 'wechatlogin-error-link-disabled' );
+			return;
+		}
+		if ( $this->isCentralAuthMissing() ) {
+			// Fail before sending the user to WeChat for a link that cannot
+			// be stored.
+			$this->showError( 'wechatlogin-error-centralauth-missing' );
 			return;
 		}
 
@@ -351,27 +433,52 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 				return;
 			}
 		}
-		if ( $this->config->getApp( $appKey ) === null ) {
+		$app = $this->config->getApp( $appKey );
+		if ( $app === null ) {
 			$this->showError( 'wechatlogin-error-invalid-config' );
 			return;
 		}
 
-		$returnTo = $this->getSafeReturnTo(
-			(string)$this->getRequest()->getText( 'returnto', '' ),
-			\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )->getFullURL()
-		);
+		$returnToTitle = (string)$this->getRequest()->getText( 'returnto', '' );
+		$returnToQuery = (string)$this->getRequest()->getText( 'returntoquery', '' );
+
+		// Starting a link changes account state, so it requires a POST with
+		// a salted edit token (the manage/chooser buttons are such forms).
+		// A bare GET (bookmark, old link, or a cross-site trigger) only
+		// shows a confirmation page and never starts the flow.
+		if ( !$this->getRequest()->wasPosted() ) {
+			$this->showLinkConfirm( $appKey, $app, $returnToTitle, $returnToQuery );
+			return;
+		}
+		$token = (string)$this->getRequest()->getVal( 'token', '' );
+		if ( !$user->matchEditToken( $token, 'wechatlogin-link' ) ) {
+			$this->showError( 'wechatlogin-error-csrf' );
+			return;
+		}
+
+		if ( $this->stateManager->isStartRateLimited( $this->getRequest() ) ) {
+			$this->logger->warning( 'WeChatLogin: link start rate limited', [
+				'user' => $user->getName(),
+			] );
+			$this->showError( 'wechatlogin-error-in-progress' );
+			return;
+		}
+
+		$manageUrl = SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )->getFullURL();
+		$returnTo = $this->getSafeReturnTo( $returnToTitle, $returnToQuery, $manageUrl );
 
 		try {
 			$state = $this->stateManager->create( $this->getRequest(), [
 				'app' => $appKey,
 				'mode' => 'link',
 				'returnTo' => $returnTo,
+				'returnToExplicit' => $returnToTitle !== '',
 				'user' => (int)$user->getId(),
 			] );
 			$url = $this->client->getAuthorizeUrl( $appKey, $state );
 		} catch ( \Throwable $e ) {
 			$this->logger->error( 'WeChatLogin: could not start account linking', [
-				'exception' => $e,
+				'exceptionClass' => get_class( $e ),
 			] );
 			$this->showError( 'wechatlogin-error-no-session' );
 			return;
@@ -380,14 +487,57 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		$this->getOutput()->redirect( $url );
 	}
 
+	private function showLinkConfirm(
+		string $appKey,
+		array $app,
+		string $returnToTitle,
+		string $returnToQuery
+	): void {
+		$this->setHeaders();
+		$out = $this->getOutput();
+		$out->addModuleStyles( 'ext.wechatlogin.styles' );
+		$out->setPageTitleMsg( $this->msg( 'wechatlogin-manage-link-heading' ) );
+		$out->addWikiMsg( 'wechatlogin-link-confirm-intro' );
+
+		$noteKey = $this->getSceneNoteKey( $app );
+		if ( $noteKey !== null ) {
+			$out->addHTML( Html::element(
+				'p',
+				[ 'class' => 'mw-wechatlogin-scene-note' ],
+				$this->msg( $noteKey )->text()
+			) );
+		}
+
+		$out->addHTML( Html::rawElement(
+			'div',
+			[ 'class' => 'mw-wechatlogin-link-buttons' ],
+			$this->buildLinkForm( $appKey, $app, $returnToTitle, $returnToQuery )
+		) );
+		$out->addHTML( Html::rawElement(
+			'p',
+			[],
+			Html::element(
+				'a',
+				[
+					'href' => SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
+						->getLocalURL(),
+				],
+				$this->msg( 'wechatlogin-cancel-back-to-manage' )->text()
+			)
+		) );
+	}
+
 	private function handleUnlink(): void {
-		$user = $this->getUser();
-		if ( !$user->isRegistered() || $user->isTemp() ) {
-			$this->showError( 'wechatlogin-error-not-logged-in' );
+		if ( !$this->requireLoggedInUser() ) {
 			return;
 		}
+		$user = $this->getUser();
 		if ( !$this->config->allowUnlink() ) {
 			$this->showError( 'wechatlogin-error-unlink-disabled' );
+			return;
+		}
+		if ( $this->isCentralAuthMissing() ) {
+			$this->showError( 'wechatlogin-error-centralauth-missing' );
 			return;
 		}
 		if ( !$this->getRequest()->wasPosted() ) {
@@ -407,10 +557,18 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			return;
 		}
 
+		// Two-step, no-JS confirmation: the manage-page button posts here
+		// without confirm=1 and only renders the confirmation page; the
+		// actual unlink needs the second POST (still token-checked above).
+		if ( (string)$this->getRequest()->getVal( 'confirm', '' ) !== '1' ) {
+			$this->showUnlinkConfirm( $identityId );
+			return;
+		}
+
 		try {
 			$status = $this->accounts->unlink( $user, $identityId );
 		} catch ( \Throwable $e ) {
-			$this->logger->error( 'WeChatLogin: unlink failed', [ 'exception' => $e ] );
+			$this->logger->error( 'WeChatLogin: unlink failed', [ 'exceptionClass' => get_class( $e ) ] );
 			$this->showError( 'wechatlogin-error-database' );
 			return;
 		}
@@ -419,18 +577,88 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 			return;
 		}
 
+		$this->logger->info( 'WeChatLogin: account unlinked', [
+			'user' => $user->getName(),
+			'identityId' => $identityId,
+		] );
+
 		$this->getOutput()->redirect(
-			\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
+			SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
 				->getFullURL( [ 'unlinked' => 1 ] )
 		);
 	}
 
-	private function handleManage(): void {
+	private function showUnlinkConfirm( int $identityId ): void {
 		$user = $this->getUser();
-		if ( !$user->isRegistered() || $user->isTemp() ) {
-			$this->showError( 'wechatlogin-error-not-logged-in' );
+		$record = null;
+		try {
+			foreach ( $this->accounts->listLinks( $user ) as $candidate ) {
+				if ( $candidate instanceof WeChatLoginRecord
+					&& $candidate->identityId === $identityId
+				) {
+					$record = $candidate;
+					break;
+				}
+			}
+		} catch ( \Throwable $e ) {
+			$this->logger->error( 'WeChatLogin: could not list links', [ 'exceptionClass' => get_class( $e ) ] );
+			$this->showError( 'wechatlogin-error-database' );
 			return;
 		}
+		if ( $record === null ) {
+			$this->showError( 'wechatlogin-error-not-found' );
+			return;
+		}
+
+		$this->setHeaders();
+		$out = $this->getOutput();
+		$out->addModuleStyles( 'ext.wechatlogin.styles' );
+		$out->setPageTitleMsg( $this->msg( 'wechatlogin-unlink-confirm-title' ) );
+		$out->addWikiMsg( 'wechatlogin-unlink-confirm-intro' );
+		$out->addHTML( Html::rawElement(
+			'ul',
+			[ 'class' => 'mw-wechatlogin-links' ],
+			$this->buildLinkRow( $record, $user, false )
+		) );
+		$out->addHTML( Html::rawElement(
+			'div',
+			[ 'class' => 'warningbox mw-wechatlogin-warning' ],
+			$this->msg( 'wechatlogin-manage-unlink-note' )->parse()
+		) );
+
+		$form = Html::openElement( 'form', [
+			'method' => 'post',
+			'action' => SpecialPage::getTitleFor( 'WeChatLogin', 'unlink' )->getLocalURL(),
+			'class' => 'mw-wechatlogin-unlink-form',
+		] )
+			. Html::hidden( 'id', $record->identityId )
+			. Html::hidden( 'confirm', '1' )
+			. Html::hidden( 'token', $user->getEditToken( 'wechatlogin-unlink' ) )
+			. Html::submitButton(
+				$this->msg( 'wechatlogin-unlink-confirm-button' )->text(),
+				[ 'class' => 'mw-wechatlogin-unlink-button' ]
+			)
+			. Html::closeElement( 'form' );
+		$out->addHTML( $form );
+		$out->addHTML( Html::rawElement(
+			'p',
+			[],
+			Html::element(
+				'a',
+				[
+					'href' => SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
+						->getLocalURL(),
+				],
+				$this->msg( 'wechatlogin-cancel-back-to-manage' )->text()
+			)
+		) );
+	}
+
+	private function handleManage(): void {
+		if ( !$this->requireLoggedInUser() ) {
+			return;
+		}
+		$user = $this->getUser();
 
 		$this->setHeaders();
 		$out = $this->getOutput();
@@ -443,82 +671,144 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 				: 'wechatlogin-manage-local-note'
 		);
 
-		if ( $this->getConfig()->get( MainConfigNames::EnableEmail ) && $user->getEmail() === '' ) {
-			$out->addWikiMsg( 'wechatlogin-manage-email-note' );
+		if ( $this->isCentralAuthMissing() ) {
+			// The shared store is configured but unavailable: say so instead
+			// of misleadingly showing "nothing linked" plus link buttons
+			// that cannot work.
+			$this->logFailure( 'wechatlogin-error-centralauth-missing' );
+			$out->addHTML( Html::rawElement(
+				'div',
+				[ 'class' => 'errorbox mw-wechatlogin-error', 'role' => 'alert' ],
+				$this->msg( 'wechatlogin-error-centralauth-missing' )->parse()
+			) );
+			$this->addPasswordAndEmailNotes();
+			return;
 		}
 
 		if ( $this->getRequest()->getCheck( 'linked' ) ) {
-			$out->addWikiMsg( 'wechatlogin-success-linked' );
+			$this->addSuccessMessage( 'wechatlogin-success-linked' );
 		}
 		if ( $this->getRequest()->getCheck( 'unlinked' ) ) {
-			$out->addWikiMsg( 'wechatlogin-success-unlinked' );
+			$this->addSuccessMessage( 'wechatlogin-success-unlinked' );
 		}
+
+		$this->addPasswordAndEmailNotes();
 
 		try {
 			$links = $this->accounts->listLinks( $user );
 		} catch ( \Throwable $e ) {
-			$this->logger->error( 'WeChatLogin: could not list links', [ 'exception' => $e ] );
-			$out->showErrorPage(
-				$this->msg( 'wechatlogin-manage-title' ),
-				$this->msg( 'wechatlogin-error-database' )
-			);
+			$this->logger->error( 'WeChatLogin: could not list links', [ 'exceptionClass' => get_class( $e ) ] );
+			$this->logFailure( 'wechatlogin-error-database' );
+			$out->addHTML( Html::rawElement(
+				'div',
+				[ 'class' => 'errorbox mw-wechatlogin-error', 'role' => 'alert' ],
+				$this->msg( 'wechatlogin-error-database' )->parse()
+			) );
 			return;
 		}
 
 		if ( $links === [] ) {
 			$out->addWikiMsg( 'wechatlogin-manage-none' );
 		} else {
+			// Warning before the list (and its unlink buttons), not after.
+			if ( $this->config->allowUnlink() ) {
+				$out->addHTML( Html::rawElement(
+					'div',
+					[ 'class' => 'warningbox mw-wechatlogin-warning' ],
+					$this->msg( 'wechatlogin-manage-unlink-note' )->parse()
+				) );
+			}
 			$html = Html::openElement( 'ul', [ 'class' => 'mw-wechatlogin-links' ] );
 			foreach ( $links as $record ) {
 				if ( !$record instanceof WeChatLoginRecord ) {
 					continue;
 				}
-				$html .= $this->buildLinkRow( $record, $user );
+				$html .= $this->buildLinkRow( $record, $user, true );
 			}
 			$html .= Html::closeElement( 'ul' );
 			$out->addHTML( $html );
-
-			if ( $this->config->allowUnlink() ) {
-				$out->addWikiMsg( 'wechatlogin-manage-unlink-note' );
-			}
 		}
 
-		if ( $this->config->allowLink() && $this->config->getApps() !== [] ) {
-			$out->addWikiMsg( 'wechatlogin-manage-link-heading' );
-			$buttons = '';
-			foreach ( $this->config->getApps() as $key => $app ) {
-				$url = \MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', 'link' )
-					->getLocalURL( [ 'app' => $key ] );
-				$buttons .= Html::element(
-					'a',
-					[ 'href' => $url, 'class' => 'mw-wechatlogin-button mw-wechatlogin-link-button' ],
-					$this->getAppLabel( $app )->text()
-				);
+		if ( $this->config->allowLink() ) {
+			if ( $this->config->getApps() === [] ) {
+				$out->addHTML( Html::rawElement(
+					'div',
+					[ 'class' => 'errorbox mw-wechatlogin-error', 'role' => 'alert' ],
+					$this->msg( 'wechatlogin-error-invalid-config' )->parse()
+				) );
+			} else {
+				$out->addWikiMsg( 'wechatlogin-manage-link-heading' );
+				$out->addWikiMsg( 'wechatlogin-manage-link-note' );
+				$out->addHTML( $this->buildAppButtons( 'link', '', '' ) );
 			}
-			$out->addHTML( Html::rawElement(
-				'div',
-				[ 'class' => 'mw-wechatlogin-link-buttons' ],
-				$buttons
-			) );
 		}
 	}
 
-	private function buildLinkRow( WeChatLoginRecord $record, $user ): string {
+	private function addSuccessMessage( string $key ): void {
+		$this->getOutput()->addHTML( Html::rawElement(
+			'div',
+			[ 'class' => 'successbox mw-wechatlogin-success', 'role' => 'status' ],
+			$this->msg( $key )->parse()
+		) );
+	}
+
+	private function addPasswordAndEmailNotes(): void {
+		$out = $this->getOutput();
+		$user = $this->getUser();
+		// Accounts created through WeChat may have no password at all; the
+		// wording is conditional because a password's existence cannot be
+		// checked reliably here.
+		$out->addWikiMsg( 'wechatlogin-manage-password-note' );
+		if ( $this->getConfig()->get( MainConfigNames::EnableEmail ) ) {
+			if ( $user->getEmail() === '' ) {
+				$out->addWikiMsg( 'wechatlogin-manage-email-note' );
+			} elseif ( !$user->isEmailConfirmed() ) {
+				$out->addWikiMsg( 'wechatlogin-manage-email-unconfirmed-note' );
+			}
+		}
+	}
+
+	private function buildLinkRow(
+		WeChatLoginRecord $record,
+		$user,
+		bool $showUnlinkForm
+	): string {
 		$parts = [];
 		foreach ( $record->apps as $appId => $appData ) {
-			$label = $this->getAppLabelByAppId( (string)$appId );
+			$label = $this->getAppDisplayLabelByAppId( (string)$appId );
 			$parts[] = Html::element(
 				'span',
 				[ 'class' => 'mw-wechatlogin-app' ],
 				$label . ' (' . $this->maskOpenId( (string)( $appData['openid'] ?? '' ) ) . ')'
 			);
+			$nickname = trim( (string)( $appData['nickname'] ?? '' ) );
+			if ( $nickname !== '' ) {
+				$parts[] = Html::element(
+					'span',
+					[ 'class' => 'mw-wechatlogin-nickname' ],
+					$this->msg( 'wechatlogin-manage-nickname', $nickname )->text()
+				);
+			}
+		}
+		if ( $record->updated > 0 ) {
+			$parts[] = Html::element(
+				'span',
+				[ 'class' => 'mw-wechatlogin-updated' ],
+				$this->msg(
+					'wechatlogin-manage-updated',
+					$this->getLanguage()->userTimeAndDate(
+						wfTimestamp( TS_MW, $record->updated ),
+						$user
+					)
+				)->text()
+			);
 		}
 
 		$unlink = '';
-		if ( $this->config->allowUnlink() ) {
+		if ( $showUnlinkForm && $this->config->allowUnlink() ) {
 			$unlink = Html::openElement( 'form', [
 				'method' => 'post',
-				'action' => \MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', 'unlink' )
+				'action' => SpecialPage::getTitleFor( 'WeChatLogin', 'unlink' )
 					->getLocalURL(),
 				'class' => 'mw-wechatlogin-unlink-form',
 			] )
@@ -542,54 +832,291 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		$out->addWikiMsg( 'wechatlogin-app-chooser-intro' );
 
 		$returnto = (string)$this->getRequest()->getText( 'returnto', '' );
+		$returntoquery = (string)$this->getRequest()->getText( 'returntoquery', '' );
+		$out->addHTML( $this->buildAppButtons( $mode, $returnto, $returntoquery ) );
+	}
+
+	/**
+	 * App buttons for the chooser and manage pages, suitable-for-this-
+	 * browser first. Apps that do not fit the current scene (QR scan inside
+	 * WeChat, official-account OAuth outside WeChat) are de-emphasised and
+	 * carry an explanation, but stay clickable.
+	 */
+	private function buildAppButtons(
+		string $mode,
+		string $returnto,
+		string $returntoquery
+	): string {
+		$apps = $this->config->getApps();
+		uasort( $apps, function ( array $a, array $b ): int {
+			return ( $this->isAppSuitable( $b ) ? 1 : 0 )
+				<=> ( $this->isAppSuitable( $a ) ? 1 : 0 );
+		} );
+
 		$buttons = '';
-		foreach ( $this->config->getApps() as $key => $app ) {
-			$query = [ 'app' => $key ];
-			if ( $returnto !== '' ) {
-				$query['returnto'] = $returnto;
+		foreach ( $apps as $key => $app ) {
+			if ( $mode === 'link' ) {
+				$buttons .= $this->buildLinkForm(
+					(string)$key,
+					$app,
+					$returnto,
+					$returntoquery
+				);
+			} else {
+				$query = [ 'app' => $key ];
+				if ( $returnto !== '' ) {
+					$query['returnto'] = $returnto;
+				}
+				if ( $returntoquery !== '' ) {
+					$query['returntoquery'] = $returntoquery;
+				}
+				$url = SpecialPage::getTitleFor( 'WeChatLogin', $mode )
+					->getLocalURL( $query );
+				$buttons .= Html::element(
+					'a',
+					[
+						'href' => $url,
+						'class' => $this->getAppButtonClass( $app ),
+					],
+					$this->getAppButtonLabel( $app )->text()
+				);
 			}
-			$url = \MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'WeChatLogin', $mode )
-				->getLocalURL( $query );
-			$buttons .= Html::element(
-				'a',
-				[ 'href' => $url, 'class' => 'mw-wechatlogin-button mw-wechatlogin-link-button' ],
-				$this->getAppLabel( $app )->text()
-			);
+			$noteKey = $this->getSceneNoteKey( $app );
+			if ( $noteKey !== null ) {
+				$buttons .= Html::element(
+					'p',
+					[ 'class' => 'mw-wechatlogin-scene-note' ],
+					$this->msg( $noteKey )->text()
+				);
+			}
 		}
-		$out->addHTML( Html::rawElement(
+		return Html::rawElement(
 			'div',
 			[ 'class' => 'mw-wechatlogin-link-buttons' ],
 			$buttons
-		) );
-	}
-
-	private function showError( string $key, array $params = [] ): void {
-		$this->setHeaders();
-		$this->getOutput()->showErrorPage(
-			$this->msg( 'wechatlogin-login-title' ),
-			$this->msg( $key, ...$params )
 		);
 	}
 
-	private function showMessageError( Message $message ): void {
-		$this->setHeaders();
-		$this->getOutput()->showErrorPage(
-			$this->msg( 'wechatlogin-login-title' ),
-			$message
-		);
+	/**
+	 * Manage/chooser link buttons are POST forms with a salted edit token,
+	 * so starting a link cannot be triggered cross-site.
+	 */
+	private function buildLinkForm(
+		string $appKey,
+		array $app,
+		string $returnto,
+		string $returntoquery
+	): string {
+		$form = Html::openElement( 'form', [
+			'method' => 'post',
+			'action' => SpecialPage::getTitleFor( 'WeChatLogin', 'link' )->getLocalURL(),
+			'class' => 'mw-wechatlogin-link-form',
+		] )
+			. Html::hidden( 'app', $appKey )
+			. Html::hidden( 'token', $this->getUser()->getEditToken( 'wechatlogin-link' ) );
+		if ( $returnto !== '' ) {
+			$form .= Html::hidden( 'returnto', $returnto );
+		}
+		if ( $returntoquery !== '' ) {
+			$form .= Html::hidden( 'returntoquery', $returntoquery );
+		}
+		$form .= Html::submitButton(
+			$this->getAppLinkLabel( $app )->text(),
+			[ 'class' => $this->getAppButtonClass( $app ) ]
+		) . Html::closeElement( 'form' );
+		return $form;
 	}
 
-	private function getAppLabel( array $app ): Message {
+	private function getAppButtonClass( array $app ): string {
+		$class = 'mw-wechatlogin-button mw-wechatlogin-link-button';
+		if ( !$this->isAppSuitable( $app ) ) {
+			$class .= ' mw-wechatlogin-button-unsuitable';
+		}
+		return $class;
+	}
+
+	private function isInWeChatBrowser(): bool {
+		$userAgent = $this->getRequest()->getHeader( 'User-Agent' );
+		return is_string( $userAgent )
+			&& stripos( $userAgent, 'MicroMessenger' ) !== false;
+	}
+
+	private function isAppSuitable( array $app ): bool {
+		$inWeChat = $this->isInWeChatBrowser();
+		return ( $app['type'] ?? '' ) === WeChatLoginConfig::TYPE_OAUTH
+			? $inWeChat
+			: !$inWeChat;
+	}
+
+	private function getSceneNoteKey( array $app ): ?string {
+		if ( $this->isAppSuitable( $app ) ) {
+			return null;
+		}
+		return ( $app['type'] ?? '' ) === WeChatLoginConfig::TYPE_OAUTH
+			? 'wechatlogin-scene-note-official-outside-wechat'
+			: 'wechatlogin-scene-note-qr-in-wechat';
+	}
+
+	/**
+	 * Login button label: an administrator-set label wins, otherwise the
+	 * default differs by app type so two apps are never indistinguishable.
+	 */
+	private function getAppButtonLabel( array $app ): Message {
+		// Config validates that a custom label is an existing message key
+		// and falls back to the per-type default otherwise.
 		return $this->msg( $this->config->getAppLabelKey( $app ) );
 	}
 
-	private function getAppLabelByAppId( string $appId ): string {
+	/**
+	 * Bind button label: binding wording, again split by app type; a custom
+	 * app label is kept inside the binding wording.
+	 */
+	private function getAppLinkLabel( array $app ): Message {
+		$label = trim( (string)( $app['label'] ?? '' ) );
+		if ( $label !== '' && $this->config->getAppLabelKey( $app ) === $label ) {
+			return $this->msg(
+				'wechatlogin-manage-link-button-custom',
+				$this->msg( $label )->text()
+			);
+		}
+		return $this->msg(
+			( $app['type'] ?? '' ) === WeChatLoginConfig::TYPE_OAUTH
+				? 'wechatlogin-manage-link-button-official'
+				: 'wechatlogin-manage-link-button-qr'
+		);
+	}
+
+	private function getAppDisplayLabelByAppId( string $appId ): string {
 		foreach ( $this->config->getApps() as $app ) {
 			if ( $app['appid'] === $appId ) {
-				return $this->getAppLabel( $app )->text();
+				$label = trim( (string)( $app['label'] ?? '' ) );
+				if ( $label !== '' && $this->config->getAppLabelKey( $app ) === $label ) {
+					return $this->msg( $label )->text();
+				}
+				return $this->msg(
+					( $app['type'] ?? '' ) === WeChatLoginConfig::TYPE_OAUTH
+						? 'wechatlogin-manage-app-official'
+						: 'wechatlogin-manage-app-qr'
+				)->text();
 			}
 		}
 		return $appId;
+	}
+
+	private function isCentralAuthMissing(): bool {
+		return $this->config->isCentralStore()
+			&& !$this->config->isCentralAuthLoaded();
+	}
+
+	/**
+	 * Logged-in, non-temp, not blocked, and allowed to read this wiki.
+	 * Renders the matching error and returns false otherwise.
+	 */
+	private function requireLoggedInUser(): bool {
+		$user = $this->getUser();
+		if ( !$user->isRegistered() || $user->isTemp() ) {
+			$this->showError( 'wechatlogin-error-not-logged-in' );
+			return false;
+		}
+		return $this->checkAccountCanManageLinks();
+	}
+
+	private function checkAccountCanManageLinks(): bool {
+		$user = $this->getUser();
+		if ( $user->getBlock() !== null ) {
+			$this->showError( 'wechatlogin-error-blocked' );
+			return false;
+		}
+		if ( !$user->isAllowed( 'read' ) ) {
+			$this->showError( 'wechatlogin-error-no-read' );
+			return false;
+		}
+		return true;
+	}
+
+	private function logFailure( string $reasonKey ): void {
+		if ( !in_array( $this->errorContext, [ 'link', 'unlink', 'manage' ], true ) ) {
+			return;
+		}
+		$this->logger->info( 'WeChatLogin: {action} failed', [
+			'action' => $this->errorContext,
+			'reason' => $reasonKey,
+			'userId' => (int)$this->getUser()->getId(),
+		] );
+	}
+
+	private function showError(
+		string $key,
+		array $params = [],
+		?string $loginReturnTo = null
+	): void {
+		$this->renderError( $this->msg( $key, ...$params ), $loginReturnTo );
+	}
+
+	private function showMessageError(
+		Message $message,
+		?string $loginReturnTo = null
+	): void {
+		$this->renderError( $message, $loginReturnTo );
+	}
+
+	/**
+	 * Error page with a way out: back to the login page, and back to the
+	 * manage page when logged in. Messages are parsed as wikitext, so
+	 * links inside them (for example to Special:MergeAccount) are clickable.
+	 */
+	private function renderError( Message $message, ?string $loginReturnTo ): void {
+		$this->logFailure( $message->getKey() );
+
+		$this->setHeaders();
+		$out = $this->getOutput();
+		$out->clearHTML();
+		$out->addModuleStyles( 'ext.wechatlogin.styles' );
+		$out->setPageTitleMsg( $this->msg( 'wechatlogin-login-title' ) );
+		$out->setRobotPolicy( 'noindex,nofollow' );
+		$out->addHTML( Html::rawElement(
+			'div',
+			[ 'class' => 'errorbox mw-wechatlogin-error', 'role' => 'alert' ],
+			$message->parse()
+		) );
+
+		$user = $this->getUser();
+		$links = [];
+		if ( $user->isRegistered() && !$user->isTemp() ) {
+			$links[] = Html::element(
+				'a',
+				[
+					'href' => SpecialPage::getTitleFor( 'WeChatLogin', 'manage' )
+						->getLocalURL(),
+				],
+				$this->msg( 'wechatlogin-error-back-to-manage' )->text()
+			);
+		}
+		if ( $loginReturnTo === null
+			&& in_array( $this->errorContext, [ 'link', 'unlink', 'manage' ], true )
+			&& !( $user->isRegistered() && !$user->isTemp() )
+		) {
+			// After logging in, land back on the manage page.
+			$loginReturnTo = 'Special:WeChatLogin/manage';
+		}
+		$loginParams = [];
+		if ( $loginReturnTo !== null && $loginReturnTo !== '' ) {
+			$loginParams['returnto'] = $loginReturnTo;
+		}
+		$links[] = Html::element(
+			'a',
+			[
+				'href' => SpecialPage::getTitleFor( 'Userlogin' )
+					->getLocalURL( $loginParams ),
+			],
+			$this->msg( 'wechatlogin-error-back-to-login' )->text()
+		);
+
+		$out->addHTML( Html::rawElement(
+			'p',
+			[ 'class' => 'mw-wechatlogin-error-nav' ],
+			implode( ' · ', $links )
+		) );
 	}
 
 	private function maskOpenId( string $openId ): string {
@@ -599,26 +1126,127 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		return substr( $openId, 0, 6 ) . '…' . substr( $openId, -4 );
 	}
 
+	private function getSafeReturnTitle( string $titleText ): ?Title {
+		$titleText = trim( $titleText );
+		if ( $titleText === '' ) {
+			return null;
+		}
+		try {
+			$title = Title::newFromText( $titleText );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+		return ( $title !== null && $title->isLocal() ) ? $title : null;
+	}
+
+	private function sanitizeQueryString( string $query ): string {
+		$query = ltrim( trim( $query ), '?' );
+		if ( $query === ''
+			|| preg_match( '/[\x00-\x20\x7f\\\\]/', $query )
+		) {
+			return '';
+		}
+		$params = [];
+		parse_str( $query, $params );
+		return $params === [] ? '' : wfArrayToCgi( $params );
+	}
+
 	/**
-	 * Only allow local titles as a return target.
+	 * Only allow local titles as a return target, preserving a sanitised
+	 * returntoquery.
 	 */
-	private function getSafeReturnTo( string $url, ?string $default = null ): string {
-		$url = trim( $url );
-		if ( $url !== '' ) {
-			try {
-				$title = Title::newFromURL( $url );
-				if ( $title === null ) {
-					$title = Title::newFromText( $url );
+	private function getSafeReturnTo(
+		string $titleText,
+		string $query = '',
+		?string $default = null
+	): string {
+		$titleText = trim( $titleText );
+		if ( $titleText !== '' ) {
+			if ( str_contains( $titleText, '://' )
+				|| str_starts_with( $titleText, '/' )
+			) {
+				$url = $this->sanitizeLocalUrl( $titleText, $default );
+				$cleanQuery = $this->sanitizeQueryString( $query );
+				if ( $cleanQuery !== '' && !str_contains( $url, '?' ) ) {
+					$url .= '?' . $cleanQuery;
 				}
-				if ( $title !== null && $title->isLocal() ) {
-					return $title->getFullURL();
+				return $url;
+			}
+			$title = $this->getSafeReturnTitle( $titleText );
+			if ( $title !== null ) {
+				$url = $title->getFullURL();
+				$cleanQuery = $this->sanitizeQueryString( $query );
+				if ( $cleanQuery !== '' ) {
+					$url .= '?' . $cleanQuery;
 				}
-			} catch ( \Throwable $e ) {
-				// Fall through to the default.
+				return $url;
 			}
 		}
 
 		return $default ?? Title::newMainPage()->getFullURL();
+	}
+
+	/**
+	 * Validate a stored/full return URL as pointing at a local title on
+	 * this server; anything else falls back to the default. The query
+	 * string is kept after re-encoding, the fragment is dropped.
+	 */
+	private function sanitizeLocalUrl( string $url, ?string $default = null ): string {
+		$fallback = $default ?? Title::newMainPage()->getFullURL();
+		$url = trim( $url );
+		if ( $url === '' || preg_match( '/[\x00-\x20\x7f\\\\]/', $url ) ) {
+			return $fallback;
+		}
+
+		$parts = parse_url( $url );
+		if ( $parts === false ) {
+			return $fallback;
+		}
+		$scheme = strtolower( (string)( $parts['scheme'] ?? '' ) );
+		if ( $scheme !== '' && !in_array( $scheme, [ 'http', 'https' ], true ) ) {
+			return $fallback;
+		}
+		$host = strtolower( (string)( $parts['host'] ?? '' ) );
+		if ( $host !== '' ) {
+			$serverHost = strtolower( (string)parse_url(
+				(string)$this->getConfig()->get( MainConfigNames::Server ),
+				PHP_URL_HOST
+			) );
+			if ( $serverHost === '' || $host !== $serverHost ) {
+				return $fallback;
+			}
+		}
+
+		$path = (string)( $parts['path'] ?? '' );
+		$query = (string)( $parts['query'] ?? '' );
+		$params = [];
+		if ( $query !== '' ) {
+			parse_str( $query, $params );
+		}
+
+		$title = null;
+		try {
+			if ( isset( $params['title'] ) && is_string( $params['title'] ) ) {
+				$title = Title::newFromText( $params['title'] );
+				unset( $params['title'] );
+			} elseif ( $path !== '' && !str_starts_with( $path, '/' ) && $host === '' ) {
+				// A bare title text rather than a URL path.
+				$title = Title::newFromText( $path );
+			} elseif ( $path !== '' ) {
+				$title = Title::newFromURL( $path );
+			}
+		} catch ( \Throwable $e ) {
+			return $fallback;
+		}
+		if ( $title === null || !$title->isLocal() ) {
+			return $fallback;
+		}
+
+		$target = $title->getFullURL();
+		if ( $params !== [] ) {
+			$target .= '?' . wfArrayToCgi( $params );
+		}
+		return $target;
 	}
 
 }

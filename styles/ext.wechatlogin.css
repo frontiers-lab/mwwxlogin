@@ -1,22 +1,72 @@
 /*
- * WeChat brand button. Kept intentionally close to WeChat green (#07c160)
- * while still inheriting the form's size and focus behaviour.
+ * WeChat button. The green is darkened from the brand #07c160 (white text
+ * on it is only 2.38:1) so white text meets WCAG AA 4.5:1:
+ *   base   #068548 -> 4.71:1
+ *   hover  #057a3e -> 5.44:1
+ *   active #046c37 -> 6.55:1
+ * Specificity (element + class, plus :hover/:focus-visible) is used instead
+ * of !important so skins and user CSS can still override it.
  */
 
-.mw-wechatlogin-button {
-	background-color: #07c160 !important;
-	border-color: #07c160 !important;
-	color: #fff !important;
+button.mw-wechatlogin-button,
+a.mw-wechatlogin-button,
+input.mw-wechatlogin-button {
+	background-color: #068548;
+	border: 1px solid #068548;
+	color: #fff;
 	font-weight: 600;
 	width: 100%;
 	margin: 0.5em 0 1em;
 }
 
-.mw-wechatlogin-button:hover,
-.mw-wechatlogin-button:focus {
-	background-color: #06ad56 !important;
-	border-color: #06ad56 !important;
-	color: #fff !important;
+button.mw-wechatlogin-button:hover,
+a.mw-wechatlogin-button:hover,
+input.mw-wechatlogin-button:hover {
+	background-color: #057a3e;
+	border-color: #057a3e;
+	color: #fff;
+}
+
+button.mw-wechatlogin-button:active,
+a.mw-wechatlogin-button:active,
+input.mw-wechatlogin-button:active {
+	background-color: #046c37;
+	border-color: #046c37;
+	color: #fff;
+}
+
+button.mw-wechatlogin-button:focus-visible,
+a.mw-wechatlogin-button:focus-visible,
+input.mw-wechatlogin-button:focus-visible {
+	background-color: #057a3e;
+	border-color: #057a3e;
+	color: #fff;
+	outline: 3px solid #046c37;
+	outline-offset: 2px;
+}
+
+/*
+ * App that does not fit the current browser scene (QR scan inside WeChat,
+ * official-account OAuth outside it): de-emphasised but still usable, with
+ * dark green text on a pale background (7.42:1, hover 6.86:1).
+ */
+button.mw-wechatlogin-button-unsuitable,
+a.mw-wechatlogin-button-unsuitable,
+input.mw-wechatlogin-button-unsuitable {
+	background-color: #eef6f1;
+	border: 1px dashed #068548;
+	color: #035c2e;
+}
+
+button.mw-wechatlogin-button-unsuitable:hover,
+a.mw-wechatlogin-button-unsuitable:hover,
+input.mw-wechatlogin-button-unsuitable:hover,
+button.mw-wechatlogin-button-unsuitable:focus-visible,
+a.mw-wechatlogin-button-unsuitable:focus-visible,
+input.mw-wechatlogin-button-unsuitable:focus-visible {
+	background-color: #e0efe6;
+	border-color: #057a3e;
+	color: #035c2e;
 }
 
 .mw-wechatlogin-link-buttons {
@@ -24,15 +74,34 @@
 	flex-direction: column;
 	gap: 0.5em;
 	margin: 1em 0;
+	max-width: 24em;
+}
+
+.mw-wechatlogin-link-buttons .mw-wechatlogin-button {
+	margin: 0;
+}
+
+.mw-wechatlogin-link-form {
+	margin: 0;
 }
 
 .mw-wechatlogin-link-button {
-	display: block;
+	display: flex;
+	align-items: center;
+	justify-content: center;
 	box-sizing: border-box;
+	min-height: 44px;
 	padding: 0.6em 1em;
 	border-radius: 2px;
 	text-align: center;
 	text-decoration: none;
+	cursor: pointer;
+}
+
+.mw-wechatlogin-scene-note {
+	color: var(--color-subtle, #54595d);
+	font-size: 0.9em;
+	margin: -0.25em 0 0.5em;
 }
 
 .mw-wechatlogin-links {
@@ -47,19 +116,39 @@
 	align-items: center;
 	gap: 0.75em;
 	padding: 0.5em 0;
-	border-bottom: 1px solid #c8ccd1;
+	border-bottom: 1px solid var(--border-color-subtle, #c8ccd1);
 }
 
 .mw-wechatlogin-app {
 	font-weight: 600;
 }
 
+.mw-wechatlogin-nickname,
+.mw-wechatlogin-updated {
+	color: var(--color-subtle, #54595d);
+}
+
 .mw-wechatlogin-unlink-form {
 	margin: 0;
 }
 
+/* Comfortable touch target, including on the confirmation page. */
 .mw-wechatlogin-unlink-button {
-	padding: 0.2em 0.8em;
+	min-height: 44px;
+	min-width: 44px;
+	padding: 0.5em 1em;
+	cursor: pointer;
+}
+
+.mw-wechatlogin-success,
+.mw-wechatlogin-warning,
+.mw-wechatlogin-error,
+.mw-wechatlogin-notice {
+	margin: 1em 0;
+}
+
+.mw-wechatlogin-error-nav {
+	margin-top: 1em;
 }
 
 /*
@@ -70,4 +159,23 @@
 input.mw-wechatlogin-username {
 	box-sizing: border-box;
 	width: 100%;
+}
+
+/* Windows forced-colors / high contrast: keep a visible button border. */
+@media (forced-colors: active) {
+	button.mw-wechatlogin-button,
+	a.mw-wechatlogin-button,
+	input.mw-wechatlogin-button {
+		border: 1px solid ButtonText;
+	}
+
+	button.mw-wechatlogin-button-unsuitable,
+	a.mw-wechatlogin-button-unsuitable,
+	input.mw-wechatlogin-button-unsuitable {
+		border: 1px dashed ButtonText;
+	}
+
+	.mw-wechatlogin-links li {
+		border-bottom-color: ButtonText;
+	}
 }

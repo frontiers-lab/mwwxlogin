@@ -6,13 +6,19 @@
  *
  * Run with: php tests/manual/smoke.php
  *
- * This file is not autoloaded by MediaWiki and must not be confused with the
- * PHPUnit tests in tests/phpunit.
+ * Positioning: this is a no-MediaWiki smoke check for environments without a
+ * wiki checkout (it stubs the handful of MediaWiki classes the tested code
+ * touches). The PHPUnit tests in tests/phpunit are the authoritative suite
+ * and cover the same behaviour plus database/client/state flows; the overlap
+ * here is deliberate but kept minimal, so when behaviour changes, update
+ * PHPUnit first and only mirror the change here if the smoke path breaks.
+ * This file is not autoloaded by MediaWiki.
  */
 
 namespace MediaWiki\Config {
 	interface Config {
 		public function get( $name );
+		public function has( $name );
 	}
 }
 
@@ -45,6 +51,16 @@ namespace MediaWiki\Message {
 		public function getKey() {
 			return $this->key;
 		}
+
+		public static function newFromKey( $key, ...$params ) {
+			return new self( $key, $params );
+		}
+
+		public function exists() {
+			// Approximation of the real message-cache lookup: only
+			// well-formed wechatlogin-* keys count as existing.
+			return preg_match( '/^wechatlogin-[a-z0-9-]+$/', $this->key ) === 1;
+		}
 	}
 }
 
@@ -76,6 +92,9 @@ namespace MediaWiki\User {
 	class UserFactory {
 	}
 	class UserIdentityLookup {
+		public function getUserIdentityByName( $name, $flags = 0 ) {
+			return null;
+		}
 	}
 	class UserNameUtils {
 		public const RIGOR_USABLE = 'usable';
@@ -180,6 +199,9 @@ namespace {
 		}
 		public function get( $name ) {
 			return $this->values[$name] ?? null;
+		}
+		public function has( $name ) {
+			return array_key_exists( $name, $this->values );
 		}
 	}
 
@@ -299,6 +321,36 @@ namespace {
 			new \MediaWiki\Extension\WeChatLogin\WeChatLoginIdentity( 'wx-web', 'openid-1', 'union-1', '<b>Alice</b>' )
 		) === 'Alice',
 		'nickname suggestion is sanitised'
+	);
+
+	// Config hardening: enum case/whitespace, string booleans, per-type
+	// default labels, and empty-$wgSecretKey handling.
+	$hardened = new \MediaWiki\Extension\WeChatLogin\WeChatLoginConfig(
+		new FakeConfig( [
+			'WeChatLoginUnionIdPolicy' => ' REQUIRE ',
+			'WeChatLoginAutoCreate' => 'false',
+			'WeChatLoginAllowLink' => 'no',
+			'SecretKey' => '',
+		] + $configValues ),
+		false
+	);
+	check( $hardened->getUnionIdPolicy() === 'require', 'unionid policy trim/lowercase' );
+	check( $hardened->autoCreate() === false, 'string "false" parses as false' );
+	check( $hardened->allowLink() === false, 'string "no" parses as false' );
+	check( $hardened->getSecretKey() === '', 'empty SecretKey gives empty key, no constant fallback' );
+	check( $hardened->hasSecretKey() === false, 'hasSecretKey reports empty SecretKey' );
+	check(
+		$hardened->getAppLabelKey( $hardened->getApp( 'web' ) ) === 'wechatlogin-button-qr',
+		'qrconnect default label is the QR key'
+	);
+	check(
+		$hardened->getAppLabelKey( $hardened->getApp( 'mp' ) ) === 'wechatlogin-button-official',
+		'oauth2 default label is the official-account key'
+	);
+	check(
+		$hardened->getAppLabelKey( [ 'type' => 'qrconnect', 'label' => 'not a message key' ] )
+			=== 'wechatlogin-button-qr',
+		'free-text label falls back to the type default'
 	);
 
 	echo "smoke test passed\n";

@@ -12,12 +12,18 @@
 namespace MediaWiki\Extension\WeChatLogin;
 
 use MediaWiki\Request\WebRequest;
+use MediaWiki\Session\Session;
 
 class WeChatLoginStateManager {
 
 	private const PENDING_KEY = 'WeChatLogin:pending';
 	private const CALLBACK_KEY = 'WeChatLogin:callback';
 	private const MAX_PENDING = 10;
+	private const STARTS_KEY = 'WeChatLogin:starts';
+	// Per-session cap on login/link starts. The callback amplifies into
+	// server-side WeChat API calls, so unauthenticated start spam must not
+	// be free; 30/hour is far above any human login pattern.
+	private const MAX_STARTS_PER_HOUR = 30;
 
 	private WeChatLoginConfig $config;
 
@@ -40,6 +46,10 @@ class WeChatLoginStateManager {
 			$pending = array_slice( $pending, -self::MAX_PENDING + 1, null, true );
 		}
 		$pending[$state] = $data + [ 'created' => time() ];
+
+		$starts = $this->loadStarts( $session );
+		$starts[] = time();
+		$session->set( self::STARTS_KEY, $starts );
 
 		$session->set( self::PENDING_KEY, $pending );
 		$session->persist();
@@ -114,14 +124,30 @@ class WeChatLoginStateManager {
 		$session->persist();
 	}
 
-	public function clearAll( WebRequest $request ): void {
-		$session = $request->getSession();
-		$session->remove( self::PENDING_KEY );
-		$session->remove( self::CALLBACK_KEY );
-		$session->persist();
+
+	/**
+	 * Whether this session has started too many OAuth flows recently.
+	 * Callers should refuse to start another one.
+	 */
+	public function isStartRateLimited( WebRequest $request ): bool {
+		return count( $this->loadStarts( $request->getSession() ) )
+			>= self::MAX_STARTS_PER_HOUR;
 	}
 
-	private function loadPending( $session ): array {
+	/** @return int[] start timestamps within the last hour */
+	private function loadStarts( Session $session ): array {
+		$starts = $session->get( self::STARTS_KEY );
+		if ( !is_array( $starts ) ) {
+			return [];
+		}
+		$cutoff = time() - 3600;
+		return array_values( array_filter(
+			array_map( 'intval', $starts ),
+			static fn ( int $t ): bool => $t > $cutoff
+		) );
+	}
+
+	private function loadPending( Session $session ): array {
 		$pending = $session->get( self::PENDING_KEY );
 		return is_array( $pending ) ? $pending : [];
 	}

@@ -22,7 +22,7 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
 		$this->prefill = $prefill;
 	}
 
-	public function getFieldInfo() {
+	public function getFieldInfo(): array {
 		$value = is_string( $this->username ) && $this->username !== ''
 			? $this->username
 			: $this->prefill;
