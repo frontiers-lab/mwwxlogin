@@ -112,7 +112,7 @@ Special:UserLogin 点击微信按钮
 - **第 2 阶段不做 OAuth 交换**：code/state 已在第 1 阶段消费，identity 存在 AuthManager 认证会话里。
 - **第 2 阶段不依赖 callback**：`takeCallback()` 返回 null 时才进入用户名阶段；因此需要在第 1 阶段结束时设置 `SESSION_USERNAME_STAGE`。
 - **未提交表单不会留下预留行**：`reserveIdentity()` 只在第 2 阶段校验通过后调用。
-- **returnTo 保留**：UI 重定向到登录页时把原始 `returnTo` 转成 `returnto`/`returntoquery` 参数，建号成功后仍回到用户最初要去的页面。
+- **returnTo 保留**：启动登录时把原始 `returnto`/`returntoquery` 参数一并与 OAuth state 保存；UI 重定向到登录页时原样带回，建号成功后仍回到用户最初要去的页面。
 
 ### 5.3 表单请求类
 
@@ -120,7 +120,6 @@ Special:UserLogin 点击微信按钮
 
 ```php
 class WeChatLoginUsernameRequest extends AuthenticationRequest {
-    public $username = '';
     private string $prefill = '';
 
     public function __construct( string $prefill = '' ) {
@@ -128,7 +127,9 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
     }
 
     public function getFieldInfo() {
-        $value = $this->username !== '' ? $this->username : $this->prefill;
+        $value = is_string( $this->username ) && $this->username !== ''
+            ? $this->username
+            : $this->prefill;
         return [
             'username' => [
                 'type' => 'string',
@@ -342,7 +343,6 @@ CI 不接触真实微信密钥；扩展配置由测试使用占位值。
 ## 11. 留给实现者的细节
 
 - 具体的 i18n 文案（中文简体/繁体、qqq 文档）。
-- `returnto` 从完整 URL 拆成 title/query 的具体转换。
 - 用户名输入框的 CSS 细节。
 - 单元测试中 mock `UserNameUtils::isCreatable()` 的返回值组合。
 - CI 的缓存与失败重试策略。
