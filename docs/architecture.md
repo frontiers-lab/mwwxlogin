@@ -12,7 +12,8 @@
 
 | Component | Responsibility |
 | --- | --- |
-| `WeChatLoginPrimaryAuthenticationProvider` | AuthManager integration: button request, redirect, continuation, PASS/FAIL, post-login mapping. |
+| `WeChatLoginPrimaryAuthenticationProvider` | AuthManager integration: button request, redirect, continuation, username form step, PASS/FAIL, post-login mapping. |
+| `WeChatLoginUsernameRequest` | Authentication request for the "choose a username" field shown during the login continuation. |
 | `WeChatLoginConfig` | Normalises `$wgWeChatLogin*`, selects local/central store, validates apps. |
 | `WeChatLoginClient` | Builds authorize URLs and calls the token/userinfo endpoints. |
 | `WeChatLoginStateManager` | One-time, session-bound OAuth state and callback payload. |
@@ -39,7 +40,7 @@ Provider -> StateManager -> Session
 `WeChatLoginStore` and `WeChatLoginAccountManager` do not know about HTTP.
 `WeChatLoginClient` does not know about MediaWiki users.
 
-## Login sequence (single wiki)
+## Login sequence (single wiki, manual username mode)
 
 ```
 Browser            Special:UserLogin        AuthManager        Provider             Store
@@ -61,25 +62,47 @@ Browser            Special:UserLogin        AuthManager        Provider         
   |                       |                     |                 | exchangeCode      |
   |                       |                     |                 | findIdentity ---->|
   |                       |                     |                 |<---- null --------|
-  |                       |                     |                 | prepareNewAccount |
+  |                       |                     |                 | store identity    |
+  |                       |                     |<-- UI(username)--|                   |
+  |<----------------------| redirect to Special:UserLogin?authAction=login-continue    |
+  |                                                                                   |
+  |  user types a username and submits                                                |
+  |----------------------> Special:UserLogin (continue)                               |
+  |                       | continueAuthentication                    |               |
+  |                       |-------------------->| continuePrimary      |               |
+  |                       |                     |---------------->|                   |
+  |                       |                     |                 | validate name     |
+  |                       |                     |                 | findIdentity ---->|
+  |                       |                     |                 |<---- null --------|
+  |                       |                     |                 | prepareWithName   |
   |                       |                     |                 | reserveIdentity ->|
   |                       |                     |<-- PASS(user) --|                   |
   |                       |                     | autoCreateUser  |                   |
   |                       |                     | autoCreatedAccount                  |
   |                       |                     |---------------->| attachCreatedUser |
+  |                       |                     | verify hook: was it really created? |
   |                       |                     | postAuthentication                  |
   |<----------------------|---------------------|                 |                   |
-  | redirect to returnTo                                                              |
+  | redirect to returnto (or main page)                                               |
 ```
+
+If the user submits an invalid or taken name, the provider answers the second
+`continueAuthentication()` with another `UI` response; the login page rerenders
+the form with the error and the attempted value. No account and no reservation
+exist until the name passes validation.
+
+The legacy `hash`/`nickname` modes still return `PASS` directly from the first
+continuation, as before.
 
 ## Login sequence (CentralAuth)
 
-The first half is identical. The differences are:
+The flow is identical; the differences are:
 
 1. `WeChatLoginConfig` selects the central store because CentralAuth is loaded.
 2. `WeChatLoginStore` writes to `virtual-centralauth`.
-3. `prepareNewAccount` reserves the identity row but does **not** create the
-   global account yet.
+3. `prepareNewAccountWithUsername()` (manual mode) or `prepareNewAccount()`
+   (legacy modes) reserves the identity row but does **not** create the global
+   account yet.
 4. AuthManager auto-creates the local account.
 5. `autoCreatedAccount` (our provider, sort 5) calls `attachCreatedUser`:
    - creates the global account with no usable password,
@@ -99,7 +122,7 @@ one person's global account to another. The user must merge first.
 
 ## Account creation policy
 
-`WeChatLoginAccountManager::prepareNewAccount()`:
+`WeChatLoginAccountManager::prepareNewAccount()` (legacy modes):
 
 1. Generate a canonical username:
    - hash mode: `<prefix><24 hex of HMAC-SHA256(identity, SecretKey)>`
@@ -110,6 +133,16 @@ one person's global account to another. The user must merge first.
 4. Return PASS to AuthManager. AuthManager creates the local user.
 5. `attachCreatedUser()` writes the local/global owner id.
 
+`WeChatLoginAccountManager::prepareNewAccountWithUsername()` (manual mode):
+
+1. Validate the submitted name with `validateChosenUsername()`:
+   `getCanonical( RIGOR_USABLE )`, `isCreatable()`, then the same local/global
+   existence check as above.
+2. Invalid or taken names return a recoverable error key
+   (`wechatlogin-error-username-invalid` / `-taken-manual`); the provider
+   rerenders the form.
+3. A valid name is reserved exactly like the legacy path.
+
 Why reserve first: two concurrent callbacks for the same WeChat identity would
 otherwise both see "no mapping", both create an account, and the second insert
 would fail too late. The reservation makes the second login fail with
@@ -119,6 +152,23 @@ Why no CentralAuth account before local creation: if
 `$wgGroupPermissions['*']['autocreateaccount']` is missing, AuthManager refuses
 to create the local user. Creating the global account earlier would leave an
 orphan that no local account owns.
+
+### Manual username race guard
+
+With user-chosen names, two different identities can choose the same name at
+the same time, and an ordinary account registration can win the race between
+validation and AuthManager's `autoCreateUser()`. If AuthManager then finds a
+local user with that name, it does not create an account; it simply proceeds to
+log the current session in as that user (`AuthManager.php:809`). Attaching the
+WeChat identity to that account would be an account takeover.
+
+The provider therefore sets `SESSION_IS_NEW` for every manual-mode login and
+`SESSION_AUTO_CREATED` in `autoCreatedAccount()` (only called when AuthManager
+really created the account). The `AuthManagerVerifyAuthentication` hook runs
+before the session user is switched and fails the login with
+`wechatlogin-error-username-race` when `SESSION_IS_NEW` is true but
+`SESSION_AUTO_CREATED` is not. `postAuthentication()` then deletes the
+reservation. Users retry with another name.
 
 ## Storage model
 
@@ -172,11 +222,13 @@ after a link is created. The manage page may use replicas.
 
 ```
 state => [
-  app      => app key,
-  mode     => 'login' | 'link',
-  returnTo => local URL,
-  user     => local user id for link mode,
-  created  => unix time,
+  app            => app key,
+  mode           => 'login' | 'link',
+  returnTo       => local URL,
+  returnToTitle  => raw returnto title (preserved across the username step),
+  returnToQuery  => raw returntoquery,
+  user           => local user id for link mode,
+  created        => unix time,
 ]
 ```
 

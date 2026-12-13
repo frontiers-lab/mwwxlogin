@@ -18,6 +18,7 @@ These work without a MediaWiki checkout:
 
 ```bash
 php tests/manual/smoke.php
+php tests/lint/check-i18n.php
 find . -name '*.php' -type f -print0 | xargs -0 -n1 php -l
 python3 -m json.tool extension.json > /dev/null
 for f in i18n/*.json; do python3 -m json.tool "$f" > /dev/null; done
@@ -40,9 +41,11 @@ composer phpunit -- --testsuite extensions --filter WeChatLogin
 The tests use `MediaWikiUnitTestCase`, `HashConfig`, mock `UserNameUtils`, and
 `NullLogger`. They cover:
 
-- config normalisation (type aliases, invalid apps, store mode, clamps)
+- config normalisation (type aliases, invalid apps, store mode, clamps, manual
+  username mode)
 - authorize URL construction for both app types
 - hash/nickname username generation and sanitisation
+- manual username validation, canonicalisation and the username form request
 
 They do **not** cover database rows, CentralAuth, or the HTTP endpoints. Those
 need an integration test with a real wiki and a mock WeChat server.
@@ -57,6 +60,9 @@ need an integration test with a real wiki and a mock WeChat server.
 5. Create a test user and try:
    - login from `Special:UserLogin`
    - direct `Special:WeChatLogin/start`
+   - a new WeChat identity: the username form appears; submit an invalid name,
+     a reserved name, an existing name, then a free name
+   - a linked WeChat identity: no username form
    - link from `Special:WeChatLogin/manage`
    - unlink (POST with token)
    - a second login with the same WeChat identity
@@ -142,13 +148,20 @@ var_dump( $config->getStoreMode(), $config->isCentralStore() );
 - Editing the central table while the wiki is configured for local store (or
   the opposite).
 - Adding a message key only to `en.json`; `qqq.json` and the Chinese files need
-  it too.
-- Creating a second username on collision. Do not do this; see `AGENTS.md`.
+  it too. `php tests/lint/check-i18n.php` catches this.
+- Creating a second username on collision. Do not do this; see `AGENTS.md`. In
+  manual mode the user retries with another name; in generated modes a
+  collision is fatal.
+- Removing or weakening the `AuthManagerVerifyAuthentication` check. Without
+  it, a name taken between validation and account creation would log the
+  WeChat user into the other account.
 
 ## Release checklist
 
 - [ ] `php -l` clean.
+- [ ] `php tests/lint/check-i18n.php` passes.
 - [ ] JSON valid.
+- [ ] CI green (`.github/workflows/ci.yml`).
 - [ ] PHPUnit unit tests pass in a MediaWiki 1.43 checkout.
 - [ ] Manual login tested in local mode.
 - [ ] Manual login tested with CentralAuth (at least SUL2).

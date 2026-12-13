@@ -35,13 +35,19 @@ These are security and correctness invariants. Do not "simplify" them away.
    linking must fail with `wechatlogin-error-account-conflict`. Attaching is
    only allowed when this extension just created the global account or the
    account is already attached.
-5. **A username collision is fatal, not a reason to invent a second name.**
-   Generating a suffixed name on collision could let a user bypass a
-   CentralAuth lock. `prepareNewAccount()` returns
-   `wechatlogin-error-username-taken` and the user must contact an admin.
-6. **Usernames are HMAC-derived from the identity and `$wgSecretKey`.** The
-   suffix makes names unpredictable. Do not replace it with a plain hash,
-   timestamp, random value or raw nickname.
+5. **A generated username collision is fatal; a user-chosen collision is
+   recoverable.** In the legacy `hash`/`nickname` modes, generating a suffixed
+   name on collision could let a user bypass a CentralAuth lock, so
+   `prepareNewAccount()` returns `wechatlogin-error-username-taken`. In the
+   default `manual` mode the user chooses the name; an invalid or taken name is
+   reported on the form (`wechatlogin-error-username-invalid` /
+   `wechatlogin-error-username-taken-manual`) and the user tries again.
+6. **Only generated usernames are HMAC-derived.** In the legacy modes the name
+   ends with an HMAC of the identity keyed by `$wgSecretKey`, which makes it
+   unpredictable and prevents pre-registration. The default `manual` mode uses
+   the name the user chose; it deliberately has no anti-squatting property.
+   Keep the HMAC code path intact for the legacy modes. Do not replace it with
+   a plain hash, timestamp, random value or raw nickname.
 7. **Local id and global id are different namespaces.** In CentralAuth mode the
    shared row stores `wli_global_id`; never write a wiki-local user id into the
    shared row (`attachCreatedUser()` passes 0 in central mode). In local mode
@@ -77,6 +83,7 @@ src/
     WeChatLoginPrimaryAuthenticationProvider.php
     WeChatBeginAuthenticationRequest.php
     WeChatContinueAuthenticationRequest.php
+    WeChatLoginUsernameRequest.php
   Special/
     SpecialWeChatLogin.php             callback/start/link/unlink/manage
   Hooks/
@@ -86,6 +93,8 @@ i18n/{en,qqq,zh-hans,zh-hant}.json
 styles/ext.wechatlogin.css
 tests/phpunit/                         MediaWikiUnitTestCase tests
 tests/manual/smoke.php                 standalone config/client/username checks
+tests/lint/check-i18n.php              message-key parity across i18n files
+.github/workflows/ci.yml               lint + MediaWiki 1.43 PHPUnit CI
 docs/                                  longer architecture/setup notes
 ```
 
@@ -107,8 +116,14 @@ Special:UserLogin
        stateManager->takeCallback() + consume(state)
        client->exchangeCode()
        store->findIdentity()
-       either accounts->findAccount() or accounts->prepareNewAccount()
+       linked -> accounts->findAccount()
+       unlinked + manual mode -> return UI(username form)
+  -> Special:UserLogin?authAction=login-continue
+       user submits a username
+  -> provider->continuePrimaryAuthentication()
+       accounts->prepareNewAccountWithUsername()
        return PASS(username)
+  -> AuthManagerVerifyAuthentication hook (must be a real creation)
   -> AuthManager auto-creates local user
   -> provider->autoCreatedAccount()  (sort 5, before CentralAuth's sort 10)
   -> provider->postAuthentication()
@@ -182,10 +197,15 @@ No local MediaWiki checkout is required to run the syntax checks:
 
 ```bash
 php tests/manual/smoke.php
+php tests/lint/check-i18n.php
 find . -name '*.php' -type f -print0 | xargs -0 -n1 php -l
 python3 -m json.tool extension.json > /dev/null
 for f in i18n/*.json; do python3 -m json.tool "$f" > /dev/null; done
 ```
+
+`.github/workflows/ci.yml` runs the same checks, then installs MediaWiki 1.43
+with MariaDB and runs the extension's PHPUnit tests. Keep it green; do not make
+it depend on real WeChat credentials.
 
 PHPUnit tests use MediaWiki's test framework. From a MediaWiki checkout with
 this extension installed:
@@ -239,6 +259,12 @@ do not claim they pass without running them.
   `$wgCentralAuthSul3SharedDomainRestrictions['allowedLocalProviders']['primaryauth']`
   and the special page to `allowedSpecialPages` if needed. See
   `docs/centralauth.md`.
+- **Manual username race.** If the chosen name already exists when AuthManager
+  reaches `newFromName()`, it skips creation and logs the session into that
+  account. The `AuthManagerVerifyAuthentication` hook fails the login when
+  `SESSION_IS_NEW` is set but `SESSION_AUTO_CREATED` is not. Do not remove it:
+  it is what prevents a WeChat identity from being attached to a concurrently
+  registered account with the same name.
 - **Callback domain.** `redirect_uri` must be on the same wiki/session domain
   as the login start. A cross-domain callback will lose the AuthManager session
   state unless CentralAuth's shared session/SUL3 setup provides it.

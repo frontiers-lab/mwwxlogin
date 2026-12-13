@@ -11,17 +11,25 @@ use MediaWiki\Extension\WeChatLogin\WeChatLoginConfig;
 use MediaWiki\Extension\WeChatLogin\WeChatLoginIdentity;
 use MediaWiki\Extension\WeChatLogin\WeChatLoginStore;
 use MediaWiki\User\UserFactory;
+use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityLookup;
 use MediaWiki\User\UserNameUtils;
 use MediaWikiUnitTestCase;
 use Psr\Log\NullLogger;
+use StatusValue;
 
 /**
  * @covers \MediaWiki\Extension\WeChatLogin\WeChatLoginAccountManager
  */
 class WeChatLoginAccountManagerTest extends MediaWikiUnitTestCase {
 
-	private function makeManager( string $mode = 'hash', string $prefix = 'Wx' ): WeChatLoginAccountManager {
+	private function makeManager(
+		string $mode = 'hash',
+		string $prefix = 'Wx',
+		?UserNameUtils $userNameUtils = null,
+		?WeChatLoginStore $store = null,
+		?UserIdentityLookup $userIdentityLookup = null
+	): WeChatLoginAccountManager {
 		$config = new WeChatLoginConfig( new HashConfig( [
 			'WeChatLoginStore' => 'local',
 			'WeChatLoginApps' => [],
@@ -35,18 +43,21 @@ class WeChatLoginAccountManagerTest extends MediaWikiUnitTestCase {
 			'SecretKey' => 'test-secret',
 		] ), false );
 
-		$userNameUtils = $this->createMock( UserNameUtils::class );
-		$userNameUtils->method( 'isUsable' )->willReturn( true );
-		$userNameUtils->method( 'getCanonical' )
-			->willReturnCallback( static function ( $name ) {
-				return $name;
-			} );
+		if ( $userNameUtils === null ) {
+			$userNameUtils = $this->createMock( UserNameUtils::class );
+			$userNameUtils->method( 'isUsable' )->willReturn( true );
+			$userNameUtils->method( 'isCreatable' )->willReturn( true );
+			$userNameUtils->method( 'getCanonical' )
+				->willReturnCallback( static function ( $name ) {
+					return $name;
+				} );
+		}
 
 		return new WeChatLoginAccountManager(
 			$config,
-			$this->createMock( WeChatLoginStore::class ),
+			$store ?? $this->createMock( WeChatLoginStore::class ),
 			$this->createMock( UserFactory::class ),
-			$this->createMock( UserIdentityLookup::class ),
+			$userIdentityLookup ?? $this->createMock( UserIdentityLookup::class ),
 			$userNameUtils,
 			new NullLogger()
 		);
@@ -59,6 +70,10 @@ class WeChatLoginAccountManagerTest extends MediaWikiUnitTestCase {
 			$unionId,
 			'Alice'
 		);
+	}
+
+	private function errorKey( StatusValue $status ): string {
+		return $status->getMessages()[0]->getKey();
 	}
 
 	public function testHashUsernameIsDeterministic(): void {
@@ -107,6 +122,103 @@ class WeChatLoginAccountManagerTest extends MediaWikiUnitTestCase {
 		$name = $manager->generateUsername( $identity );
 
 		$this->assertMatchesRegularExpression( '/^Wx[0-9a-f]{24}$/', $name );
+	}
+
+	public function testSuggestUsernameSanitisesNickname(): void {
+		$manager = $this->makeManager( 'manual' );
+
+		$identity = new WeChatLoginIdentity( 'wx123', 'openid-1', 'union-1', '<b>Alice</b>' );
+		$this->assertSame( 'Alice', $manager->suggestUsername( $identity ) );
+	}
+
+	public function testSuggestUsernameRejectsInvalidNickname(): void {
+		$manager = $this->makeManager( 'manual' );
+
+		$identity = new WeChatLoginIdentity( 'wx123', 'openid-1', 'union-1', '###' );
+		$this->assertSame( '', $manager->suggestUsername( $identity ) );
+	}
+
+	public function testValidateChosenUsernameRejectsEmpty(): void {
+		$manager = $this->makeManager( 'manual' );
+
+		$status = $manager->validateChosenUsername( '   ' );
+		$this->assertFalse( $status->isOK() );
+		$this->assertSame( 'wechatlogin-error-username-invalid', $this->errorKey( $status ) );
+	}
+
+	public function testValidateChosenUsernameCanonicalises(): void {
+		$userNameUtils = $this->createMock( UserNameUtils::class );
+		$userNameUtils->method( 'isUsable' )->willReturn( true );
+		$userNameUtils->method( 'isCreatable' )->willReturn( true );
+		$userNameUtils->method( 'getCanonical' )
+			->willReturnCallback( static function ( $name ) {
+				return ucfirst( $name );
+			} );
+
+		$manager = $this->makeManager( 'manual', 'Wx', $userNameUtils );
+
+		$status = $manager->validateChosenUsername( 'alice' );
+		$this->assertTrue( $status->isOK() );
+		$this->assertSame( 'Alice', $status->getValue() );
+	}
+
+	public function testValidateChosenUsernameRejectsUnusable(): void {
+		$userNameUtils = $this->createMock( UserNameUtils::class );
+		$userNameUtils->method( 'getCanonical' )->willReturn( false );
+
+		$manager = $this->makeManager( 'manual', 'Wx', $userNameUtils );
+
+		$status = $manager->validateChosenUsername( 'Sysop' );
+		$this->assertFalse( $status->isOK() );
+		$this->assertSame( 'wechatlogin-error-username-invalid', $this->errorKey( $status ) );
+	}
+
+	public function testValidateChosenUsernameRejectsUncreatable(): void {
+		$userNameUtils = $this->createMock( UserNameUtils::class );
+		$userNameUtils->method( 'getCanonical' )
+			->willReturnCallback( static function ( $name ) {
+				return $name;
+			} );
+		$userNameUtils->method( 'isCreatable' )->willReturn( false );
+
+		$manager = $this->makeManager( 'manual', 'Wx', $userNameUtils );
+
+		$status = $manager->validateChosenUsername( 'Alice@example' );
+		$this->assertFalse( $status->isOK() );
+		$this->assertSame( 'wechatlogin-error-username-invalid', $this->errorKey( $status ) );
+	}
+
+	public function testPrepareNewAccountWithUsernameRejectsTakenName(): void {
+		$existing = $this->createMock( UserIdentity::class );
+		$existing->method( 'isRegistered' )->willReturn( true );
+
+		$userIdentityLookup = $this->createMock( UserIdentityLookup::class );
+		$userIdentityLookup->method( 'getUserIdentityByName' )->willReturn( $existing );
+
+		$manager = $this->makeManager( 'manual', 'Wx', null, null, $userIdentityLookup );
+
+		$status = $manager->prepareNewAccountWithUsername( $this->identity(), 'Alice' );
+		$this->assertFalse( $status->isOK() );
+		$this->assertSame( 'wechatlogin-error-username-taken-manual', $this->errorKey( $status ) );
+	}
+
+	public function testPrepareNewAccountWithUsernameReservesName(): void {
+		$store = $this->createMock( WeChatLoginStore::class );
+		$store->method( 'reserveIdentity' )->willReturn( StatusValue::newGood( [
+			'identityId' => 7,
+			'existing' => false,
+			'record' => null,
+		] ) );
+
+		$manager = $this->makeManager( 'manual', 'Wx', null, $store );
+
+		$status = $manager->prepareNewAccountWithUsername( $this->identity(), 'Alice' );
+		$this->assertTrue( $status->isOK() );
+		$this->assertSame( [
+			'username' => 'Alice',
+			'identityId' => 7,
+			'isNew' => true,
+		], $status->getValue() );
 	}
 
 }

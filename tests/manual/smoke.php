@@ -84,6 +84,10 @@ namespace MediaWiki\User {
 			return $name !== '';
 		}
 
+		public function isCreatable( string $name ): bool {
+			return $name !== '' && strpos( $name, '@' ) === false;
+		}
+
 		public function getCanonical( string $name, string $validate = self::RIGOR_USABLE ) {
 			return ucfirst( $name );
 		}
@@ -135,6 +139,33 @@ namespace MediaWiki\Extension\WeChatLogin {
 
 namespace {
 	define( 'PROTO_CURRENT', '' );
+
+	if ( !class_exists( 'StatusValue' ) ) {
+		class StatusValue {
+			private array $errors = [];
+			private $value = null;
+
+			public static function newFatal( $key, array $params = [] ): self {
+				$status = new self();
+				$status->errors[] = (string)$key;
+				return $status;
+			}
+
+			public static function newGood( $value = null ): self {
+				$status = new self();
+				$status->value = $value;
+				return $status;
+			}
+
+			public function isOK(): bool {
+				return $this->errors === [];
+			}
+
+			public function getValue() {
+				return $this->value;
+			}
+		}
+	}
 
 	$base = dirname( __DIR__, 2 ) . '/src/';
 	require_once $base . 'WeChatLoginConfig.php';
@@ -246,6 +277,29 @@ namespace {
 		)
 	);
 	check( preg_match( '/^Alice [0-9a-f]{16}$/', $nickname ) === 1, 'nickname username shape' );
+
+	$manualConfig = new \MediaWiki\Extension\WeChatLogin\WeChatLoginConfig(
+		new FakeConfig( [ 'WeChatLoginUsernameMode' => 'manual' ] + $configValues ), false
+	);
+	$manualManager = new \MediaWiki\Extension\WeChatLogin\WeChatLoginAccountManager(
+		$manualConfig,
+		new \MediaWiki\Extension\WeChatLogin\WeChatLoginStore(),
+		new \MediaWiki\User\UserFactory(),
+		new \MediaWiki\User\UserIdentityLookup(),
+		new \MediaWiki\User\UserNameUtils(),
+		new \Psr\Log\NullLogger()
+	);
+	check( $manualConfig->getUsernameMode() === 'manual', 'manual mode is recognised' );
+	$valid = $manualManager->validateChosenUsername( 'alice' );
+	check( $valid->isOK() && $valid->getValue() === 'Alice', 'manual username canonicalised' );
+	$invalid = $manualManager->validateChosenUsername( 'alice@example' );
+	check( !$invalid->isOK(), 'manual username rejects invalid characters' );
+	check(
+		$manualManager->suggestUsername(
+			new \MediaWiki\Extension\WeChatLogin\WeChatLoginIdentity( 'wx-web', 'openid-1', 'union-1', '<b>Alice</b>' )
+		) === 'Alice',
+		'nickname suggestion is sanitised'
+	);
 
 	echo "smoke test passed\n";
 }

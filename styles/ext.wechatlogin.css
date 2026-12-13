@@ -61,3 +61,13 @@
 .mw-wechatlogin-unlink-button {
 	padding: 0.2em 0.8em;
 }
+
+/*
+ * Username field shown once for a new WeChat account. Keep it full width so
+ * the form reads as a single, deliberate step on the login page.
+ */
+.mw-wechatlogin-username input,
+input.mw-wechatlogin-username {
+	box-sizing: border-box;
+	width: 100%;
+}

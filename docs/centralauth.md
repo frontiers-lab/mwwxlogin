@@ -91,14 +91,28 @@ mapping. An administrator should fix CentralAuth and then attach/remove the
 local account manually. The extension will not silently adopt an existing
 local name on a later login (that would be an account-takeover risk).
 
-### Why a collision is fatal
+### Why a generated-name collision is fatal
 
-The generated username is an HMAC of the WeChat identity. If a global account
-with that exact name already exists, the extension does **not** append a random
-suffix and create a second account. That would let a user bypass a CentralAuth
-lock (the locked account keeps the original name; the new name gets a fresh,
-unlocked account). Instead, login fails with
-`wechatlogin-error-username-taken` and an administrator must investigate.
+In the legacy `hash`/`nickname` modes the generated username is an HMAC of the
+WeChat identity. If a global account with that exact name already exists, the
+extension does **not** append a random suffix and create a second account. That
+would let a user bypass a CentralAuth lock (the locked account keeps the
+original name; the new name gets a fresh, unlocked account). Instead, login
+fails with `wechatlogin-error-username-taken` and an administrator must
+investigate.
+
+In the default `manual` mode the user chooses the name. A name that already
+exists as a global account on **any** wiki is rejected on the form with
+`wechatlogin-error-username-taken-manual`; the user picks another name. This is
+safe because the name is not derived from the identity, so choosing a different
+name is not a way around a lock.
+
+Concurrent first-time creation of the same name on two wikis is a known small
+race: the local account may be created before the global account registration
+fails. The identity then remains unlinked, and the next login asks for a name
+again. The extension does not create the global account early to reserve the
+name, because that would leave an orphan global account if local auto-creation
+is denied.
 
 ### Locked and suppressed accounts
 

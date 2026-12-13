@@ -26,6 +26,7 @@ use MediaWiki\Extension\WeChatLogin\WeChatLoginStateManager;
 use MediaWiki\Extension\WeChatLogin\WeChatLoginStatus;
 use MediaWiki\Html\Html;
 use MediaWiki\Logger\LoggerFactory;
+use MediaWiki\MainConfigNames;
 use MediaWiki\Message\Message;
 use MediaWiki\SpecialPage\UnlistedSpecialPage;
 use MediaWiki\Title\Title;
@@ -222,13 +223,21 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 		}
 
 		if ( $response->status === \MediaWiki\Auth\AuthenticationResponse::UI ) {
-			// A secondary provider (for example two-factor authentication)
-			// needs more input. The AuthManager state is still in the session;
-			// send the user to the normal login UI in "continue" mode.
+			// The provider needs more input (for example, a username for a new
+			// account). The AuthManager state is still in the session; send the
+			// user to the normal login UI in "continue" mode and preserve the
+			// original return target across the extra step.
+			$params = [ 'authAction' => AuthManager::ACTION_LOGIN_CONTINUE ];
+			$returnToTitle = (string)( $pending['returnToTitle'] ?? '' );
+			if ( $returnToTitle !== '' ) {
+				$params['returnto'] = $returnToTitle;
+			}
+			$returnToQuery = (string)( $pending['returnToQuery'] ?? '' );
+			if ( $returnToQuery !== '' ) {
+				$params['returntoquery'] = $returnToQuery;
+			}
 			$this->getOutput()->redirect(
-				\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'Userlogin' )->getFullURL( [
-					'authAction' => AuthManager::ACTION_LOGIN_CONTINUE,
-				] )
+				\MediaWiki\SpecialPage\SpecialPage::getTitleFor( 'Userlogin' )->getFullURL( $params )
 			);
 			return;
 		}
@@ -433,6 +442,10 @@ class SpecialWeChatLogin extends UnlistedSpecialPage {
 				? 'wechatlogin-manage-central-note'
 				: 'wechatlogin-manage-local-note'
 		);
+
+		if ( $this->getConfig()->get( MainConfigNames::EnableEmail ) && $user->getEmail() === '' ) {
+			$out->addWikiMsg( 'wechatlogin-manage-email-note' );
+		}
 
 		if ( $this->getRequest()->getCheck( 'linked' ) ) {
 			$out->addWikiMsg( 'wechatlogin-success-linked' );

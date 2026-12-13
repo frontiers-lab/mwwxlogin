@@ -21,9 +21,11 @@ browser session.
 - Shared mapping table in the CentralAuth database for a wiki farm, keyed by
   the CentralAuth global user id.
 - Unionid support, so the same person is one account across multiple apps.
-- Hash (pseudonymous) or nickname-based usernames. Both include an HMAC suffix
-  derived from `$wgSecretKey`, which prevents username pre-registration and
-  account takeover.
+- User-chosen usernames for new accounts (the default), validated against
+  MediaWiki's rules and existing local/CentralAuth accounts. Conflicts are
+  recoverable: the user stays on the form and picks another name.
+- Optional legacy hash (pseudonymous) or nickname-based usernames. Both include
+  an HMAC suffix derived from `$wgSecretKey`.
 - Works alongside local passwords and CentralAuth password login; it adds a
   primary provider instead of replacing the existing stack.
 - No JavaScript SDK and no third-party PHP dependencies.
@@ -146,7 +148,7 @@ All settings:
 | `$wgWeChatLoginApps` | `[]` | Map of app key to `appid`, `secret`, `type`, optional `scope`, `label`, `redirect_uri`, `lang`. |
 | `$wgWeChatLoginStore` | `'auto'` | `auto` (CentralAuth if installed, otherwise local), `local`, or `central`. |
 | `$wgWeChatLoginAutoCreate` | `true` | Create a wiki account when the WeChat identity is not linked. |
-| `$wgWeChatLoginUsernameMode` | `'hash'` | `hash` (`Wx` + 24 hex) or `nickname` (sanitised nickname + space + 16 hex). |
+| `$wgWeChatLoginUsernameMode` | `'manual'` | `manual` (user chooses a username), `hash` (`Wx` + 24 hex) or `nickname` (sanitised nickname + 16 hex). |
 | `$wgWeChatLoginUsernamePrefix` | `'Wx'` | Prefix for hash-mode usernames. |
 | `$wgWeChatLoginUnionIdPolicy` | `'prefer'` | `prefer`, `require`, or `ignore`. |
 | `$wgWeChatLoginAllowLink` | `true` | Allow logged-in users to link WeChat. |
@@ -207,9 +209,14 @@ See [docs/centralauth.md](docs/centralauth.md) for the full SUL2/SUL3 setup.
 - `Special:WeChatLogin/unlink` is a POST endpoint with a CSRF token.
 - If automatic creation is disabled, users must log in with their wiki account
   first, then link WeChat.
-- Accounts created by WeChat have no usable password. Unlinking the only login
-  method can lock the user out; the manage page shows a warning. Set a password
-  or keep a second linked account first.
+- Accounts created by WeChat have no usable password. Users can set one at
+  `Special:ChangePassword` and an email at `Special:ChangeEmail` after logging
+  in; neither asks for an old password in MediaWiki 1.43. Unlinking the only
+  login method can lock the user out; the manage page shows a warning. Set a
+  password or keep a second linked account first.
+- On wikis with `$wgEmailConfirmToEdit = true`, a new WeChat user must set and
+  confirm an email before editing. The manage page links to
+  `Special:ChangeEmail` as a reminder.
 
 ## Login flow
 
@@ -220,11 +227,14 @@ See [docs/centralauth.md](docs/centralauth.md) for the full SUL2/SUL3 setup.
    `state`.
 4. The callback verifies the state, stores the code briefly in the session, and
    calls `AuthManager::continueAuthentication()`.
-5. The provider exchanges the code server-side, resolves `openid`/`unionid`,
-   finds or creates the wiki account, and returns PASS.
-6. `AuthManager` creates the local account if needed and runs secondary
+5. The provider exchanges the code server-side and resolves `openid`/`unionid`.
+   If the identity is not linked yet and automatic creation is enabled, it asks
+   the user to choose a username (in `manual` mode) and validates it against
+   MediaWiki's rules and existing local/CentralAuth accounts.
+6. On the next step the provider reserves the identity and returns PASS.
+7. `AuthManager` creates the local account if needed and runs secondary
    providers (blocks, CentralAuth checks, etc.).
-7. `postAuthentication` records the mapping and ensures the local account is
+8. `postAuthentication` records the mapping and ensures the local account is
    attached to its CentralAuth global account.
 
 See [docs/architecture.md](docs/architecture.md) for the component diagram and
@@ -238,11 +248,18 @@ sequence.
   `$wgWeChatLoginStateTtl`.
 - Mapping lookups use `unionid` when available, then `(appid, openid)`. Unique
   indexes prevent one WeChat identity from being attached to two accounts.
-- New usernames contain an HMAC of the WeChat identity keyed by
-  `$wgSecretKey`. This makes them unpredictable and prevents an attacker from
-  pre-registering the name of a target.
-- A username collision is a hard failure, not a reason to create a second
-  account. This avoids bypassing a CentralAuth lock by generating a new name.
+- New usernames in `manual` mode are chosen by the user and validated against
+  MediaWiki's rules, reserved names, local accounts and (with CentralAuth)
+  global accounts. A conflict keeps the user on the form; the extension never
+  invents a second name.
+- The optional `hash`/`nickname` modes still append an HMAC of the WeChat
+  identity keyed by `$wgSecretKey`. That makes generated names unpredictable
+  and prevents an attacker from pre-registering the name of a target. Manual
+  mode deliberately does not have this property: a user-chosen name can be
+  squatted like any ordinary wiki username.
+- A collision on a generated name is a hard failure, not a reason to create a
+  second account. This avoids bypassing a CentralAuth lock by generating a new
+  name.
 - CentralAuth global accounts created by the extension have no usable password.
 - The extension logs a short fingerprint of the openid, not the openid itself.
   It never logs the code, access token, app secret or state.
@@ -262,6 +279,7 @@ sequence.
 | Login returns "no session" | Cookies are blocked or `$wgCookieSameSite` is too strict for the cross-site callback. Use `lax` for the session cookie. |
 | "The login workflow is not in progress" | The session expired or the callback was opened in a different browser. The QR flow must return to the same browser session. |
 | Account creation fails with a permission error | Grant `$wgGroupPermissions['*']['autocreateaccount'] = true;` or set `$wgWeChatLoginAutoCreate = false`. |
+| Username form says the name is taken | The name exists locally or, with CentralAuth, on another wiki. Ask the user to choose another name; do not work around it by renaming an existing account. |
 | CentralAuth conflict | Merge the local account with CentralAuth first (`Special:MergeAccount`); do not force-attach. |
 | Tables missing | Run `php maintenance/run.php update` on the wiki, with CentralAuth loaded if using central mode. |
 
@@ -273,7 +291,9 @@ the HTTP client is written not to log request URLs that contain the app secret.
 - `AGENTS.md` is the repository guide for other agents and contributors.
 - [docs/development.md](docs/development.md) explains the code layout, invariants
   and test commands.
-- Run `php -l` on every PHP file and validate JSON before committing.
+- Run `php -l` on every PHP file, `php tests/lint/check-i18n.php`, and validate
+  JSON before committing. CI does the same and runs PHPUnit against MediaWiki
+  1.43.
 - PHPUnit tests live in `tests/phpunit/` and use MediaWiki's test framework.
 
 ## License
@@ -305,8 +325,9 @@ $wgGroupPermissions['*']['autocreateaccount'] = true;
 3. 执行 `php maintenance/run.php update`。
 4. 如果使用 CentralAuth，扩展会自动把映射表建到 CentralAuth 共享库；
    确保所有 wiki 都加载本扩展，并在所有 wiki 上执行 update。
-5. 登录页会出现「使用微信登录」按钮；登录后可在
-   `Special:WeChatLogin/manage` 管理绑定。
+5. 登录页会出现「使用微信登录」按钮；首次登录的新用户会被要求选择一个
+   用户名（默认 `manual` 模式），之后可在 `Special:WeChatLogin/manage`
+   管理绑定。已建账号没有密码，可在 `Special:ChangePassword` 设置。
 
 更多细节见 [docs/configuration.md](docs/configuration.md)、
 [docs/centralauth.md](docs/centralauth.md) 和

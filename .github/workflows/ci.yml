@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: PHP syntax
+        run: |
+          set -euo pipefail
+          find . -name '*.php' -not -path './.git/*' -print0 \
+            | xargs -0 -n1 php -l > /dev/null
+
+      - name: JSON files
+        run: |
+          set -euo pipefail
+          python3 -m json.tool extension.json > /dev/null
+          for f in i18n/*.json; do
+            python3 -m json.tool "$f" > /dev/null
+          done
+
+      - name: i18n key parity
+        run: php tests/lint/check-i18n.php
+
+      - name: Standalone smoke test
+        run: php tests/manual/smoke.php
+
+  phpunit:
+    name: MediaWiki 1.43 PHPUnit
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: lint
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_DATABASE: wiki
+          MARIADB_USER: wiki
+          MARIADB_PASSWORD: wiki
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - name: Check out extension
+        uses: actions/checkout@v4
+        with:
+          path: extension
+
+      - name: Check out MediaWiki 1.43
+        uses: actions/checkout@v4
+        with:
+          repository: wikimedia/mediawiki
+          ref: REL1_43
+          path: mediawiki
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, dom, gd, intl, mbstring, mysqli, pdo_mysql, xml, zip
+          coverage: none
+          tools: composer
+
+      - name: Link the extension into MediaWiki
+        run: ln -s "$GITHUB_WORKSPACE/extension" "$GITHUB_WORKSPACE/mediawiki/extensions/WeChatLogin"
+
+      - name: Install MediaWiki dependencies
+        working-directory: mediawiki
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Install a test wiki
+        working-directory: mediawiki
+        run: |
+          php maintenance/run.php install \
+            --dbtype=mysql \
+            --dbserver=127.0.0.1 \
+            --dbport=3306 \
+            --dbname=wiki \
+            --dbuser=wiki \
+            --dbpass=wiki \
+            --server=http://localhost:8080 \
+            --scriptpath='' \
+            --lang=en \
+            --pass='AdminPass123' \
+            Admin
+
+      - name: Enable the extension
+        working-directory: mediawiki
+        run: |
+          echo "wfLoadExtension( 'WeChatLogin' );" >> LocalSettings.php
+          echo "\$wgGroupPermissions['*']['autocreateaccount'] = true;" >> LocalSettings.php
+
+      - name: Run schema updates
+        working-directory: mediawiki
+        run: php maintenance/run.php update --quick
+
+      - name: PHPUnit
+        working-directory: mediawiki
+        run: composer phpunit -- --testsuite extensions --filter WeChatLogin

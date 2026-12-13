@@ -137,7 +137,11 @@ a maintenance window.
 - The app secret is server-side only.
 - State is random, one-time and session-bound.
 - Mapping uniqueness is enforced by indexes.
-- A username collision is fatal; no automatic second account.
+- A generated-name collision is fatal; no automatic second account. In
+  `manual` mode the user retries with another name.
+- A chosen name taken between validation and account creation aborts the login
+  via the `AuthManagerVerifyAuthentication` hook instead of logging into the
+  other account.
 - CentralAuth attach is refused for an existing global account that is not
   attached locally.
 - The extension creates global accounts without a usable password.

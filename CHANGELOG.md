@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0
+
+- New accounts created through WeChat now ask the user to choose a wiki
+  username (`$wgWeChatLoginUsernameMode = 'manual'`, the new default).
+- Usernames are validated against MediaWiki's rules, reserved names, local
+  accounts and (with CentralAuth) global accounts. Invalid or taken names are
+  recoverable: the user stays on the form and retries.
+- Added an `AuthManagerVerifyAuthentication` guard that aborts a login if the
+  chosen username was taken between validation and account creation, instead of
+  attaching the WeChat identity to the other account.
+- The previous HMAC-derived `hash` and `nickname` modes remain available as
+  explicit opt-outs. They still treat a generated-name collision as fatal.
+- Existing accounts are unaffected; renaming still requires
+  `Special:RenameUser`.
+- Added an email hint on `Special:WeChatLogin/manage` and documented that
+  WeChat-created accounts have no password until the user sets one at
+  `Special:ChangePassword`.
+- Added CI (PHP lint, JSON/i18n parity, MediaWiki 1.43 PHPUnit).
+
 ## 1.0.0
 
 Initial release.

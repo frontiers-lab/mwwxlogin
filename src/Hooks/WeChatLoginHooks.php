@@ -8,14 +8,18 @@
 
 namespace MediaWiki\Extension\WeChatLogin\Hooks;
 
+use MediaWiki\Auth\AuthenticationResponse;
 use MediaWiki\Auth\AuthManager;
 use MediaWiki\Extension\WeChatLogin\Auth\WeChatBeginAuthenticationRequest;
+use MediaWiki\Extension\WeChatLogin\Auth\WeChatLoginPrimaryAuthenticationProvider;
+use MediaWiki\Extension\WeChatLogin\Auth\WeChatLoginUsernameRequest;
 use MediaWiki\Installer\DatabaseUpdater;
 use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Message\Message;
 use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\SpecialPage\SpecialPage;
+use MediaWiki\User\UserIdentity;
 
 class WeChatLoginHooks {
 
@@ -25,6 +29,25 @@ class WeChatLoginHooks {
 		array &$formDescriptor,
 		$action
 	): void {
+		if ( $action === AuthManager::ACTION_LOGIN_CONTINUE ) {
+			foreach ( $requests as $request ) {
+				if ( !$request instanceof WeChatLoginUsernameRequest ) {
+					continue;
+				}
+				if ( isset( $formDescriptor['username'] ) ) {
+					$formDescriptor['username'] += [
+						'autofocus' => true,
+						'maxlength' => 235,
+						'placeholder-message' => 'wechatlogin-username-placeholder',
+						'help-message' => 'wechatlogin-username-help',
+						'cssclass' => 'mw-wechatlogin-username',
+					];
+				}
+				break;
+			}
+			return;
+		}
+
 		if ( $action !== AuthManager::ACTION_LOGIN ) {
 			return;
 		}
@@ -42,6 +65,38 @@ class WeChatLoginHooks {
 				$formDescriptor[$name]['weight'] = 110;
 			}
 		}
+	}
+
+	/**
+	 * Last line of defence for manual username selection.
+	 *
+	 * If this login was supposed to create a new account but AuthManager found
+	 * an existing account with the chosen name (a concurrent registration won
+	 * the race), abort before the session is switched to that account.
+	 */
+	public static function onAuthManagerVerifyAuthentication(
+		?UserIdentity $user,
+		AuthenticationResponse &$response,
+		AuthManager $authManager,
+		array $info
+	): bool {
+		if ( ( $info['action'] ?? '' ) !== AuthManager::ACTION_LOGIN
+			|| ( $info['primaryId'] ?? '' ) !== WeChatLoginPrimaryAuthenticationProvider::ID
+		) {
+			return true;
+		}
+
+		if ( !WeChatLoginPrimaryAuthenticationProvider::isUnexpectedExistingAccount( $authManager ) ) {
+			return true;
+		}
+
+		LoggerFactory::getInstance( 'WeChatLogin' )->warning(
+			'WeChatLogin: chosen username was taken between validation and account creation'
+		);
+		$response = AuthenticationResponse::newFail(
+			Message::newFromKey( 'wechatlogin-error-username-race' )
+		);
+		return false;
 	}
 
 	public static function onBeforePageDisplay( $out, $skin ): void {
@@ -142,6 +197,9 @@ class WeChatLoginHooks {
 			'wechatlogin-error-account-locked',
 			'wechatlogin-error-already-linked',
 			'wechatlogin-error-username-taken',
+			'wechatlogin-error-username-taken-manual',
+			'wechatlogin-error-username-invalid',
+			'wechatlogin-error-username-race',
 			'wechatlogin-error-create-failed',
 			'wechatlogin-error-username',
 			'wechatlogin-error-centralauth-missing',

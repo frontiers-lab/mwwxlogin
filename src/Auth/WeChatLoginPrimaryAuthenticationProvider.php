@@ -38,9 +38,10 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 	private const SESSION_IDENTITY = 'WeChatLogin:identity';
 	private const SESSION_IDENTITY_ID = 'WeChatLogin:identityId';
 	private const SESSION_EXPECTED_USER = 'WeChatLogin:expectedUser';
-	private const SESSION_IS_NEW = 'WeChatLogin:isNew';
-	private const SESSION_AUTO_CREATED = 'WeChatLogin:autoCreated';
+	public const SESSION_IS_NEW = 'WeChatLogin:isNew';
+	public const SESSION_AUTO_CREATED = 'WeChatLogin:autoCreated';
 	private const SESSION_RETURN_TO = 'WeChatLogin:returnTo';
+	private const SESSION_USERNAME_STAGE = 'WeChatLogin:usernameStage';
 
 	private WeChatLoginConfig $weChatConfig;
 	private WeChatLoginClient $client;
@@ -109,10 +110,13 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 		}
 
 		try {
-			$state = $this->stateManager->create( $this->manager->getRequest(), [
+			$webRequest = $this->manager->getRequest();
+			$state = $this->stateManager->create( $webRequest, [
 				'app' => $appKey,
 				'mode' => 'login',
 				'returnTo' => (string)( $request->returnToUrl ?? '' ),
+				'returnToTitle' => (string)$webRequest->getText( 'returnto', '' ),
+				'returnToQuery' => (string)$webRequest->getText( 'returntoquery', '' ),
 				'user' => 0,
 			] );
 		} catch ( \Throwable $e ) {
@@ -157,7 +161,10 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 		$request = $this->manager->getRequest();
 		$callback = $this->stateManager->takeCallback( $request );
 		if ( $callback === null ) {
-			return $this->fail( 'wechatlogin-error-workflow' );
+			// The OAuth callback was consumed in the first continuation step.
+			// A second step without a callback is only valid while the user is
+			// choosing a username for a new account.
+			return $this->continueUsernameSelection( $reqs );
 		}
 
 		$state = (string)( $callback['state'] ?? '' );
@@ -235,6 +242,10 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 			return $this->fail( 'wechatlogin-error-no-account' );
 		}
 
+		if ( $this->weChatConfig->getUsernameMode() === WeChatLoginConfig::USERNAME_MANUAL ) {
+			return $this->beginUsernameSelection( $identity, $pending );
+		}
+
 		$prepared = $this->accounts->prepareNewAccount( $identity );
 		if ( !$prepared->isOK() ) {
 			$this->logIdentity( 'WeChat account creation failed', $identity, [
@@ -260,6 +271,157 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 		return AuthenticationResponse::newPass( $username );
 	}
 
+	/**
+	 * First step of manual username selection: remember the identity and ask
+	 * the login page to render a username form.
+	 */
+	private function beginUsernameSelection( WeChatLoginIdentity $identity, array $pending ): AuthenticationResponse {
+		$this->manager->setAuthenticationSessionData( self::SESSION_IDENTITY, $this->identityData( $identity ) );
+		$this->manager->setAuthenticationSessionData( self::SESSION_IDENTITY_ID, 0 );
+		$this->manager->setAuthenticationSessionData( self::SESSION_EXPECTED_USER, '' );
+		$this->manager->setAuthenticationSessionData( self::SESSION_IS_NEW, true );
+		$this->manager->setAuthenticationSessionData(
+			self::SESSION_RETURN_TO,
+			(string)( $pending['returnTo'] ?? '' )
+		);
+		$this->manager->setAuthenticationSessionData( self::SESSION_USERNAME_STAGE, true );
+
+		$this->logIdentity( 'WeChat login requires a username', $identity );
+
+		return $this->usernameForm(
+			$this->accounts->suggestUsername( $identity ),
+			new Message( 'wechatlogin-username-prompt' ),
+			'warning'
+		);
+	}
+
+	/**
+	 * Second step: validate the chosen username and finish the login.
+	 */
+	private function continueUsernameSelection( array $reqs ): AuthenticationResponse {
+		if ( $this->weChatConfig->isCentralStore() && !$this->weChatConfig->isCentralAuthLoaded() ) {
+			return $this->fail( 'wechatlogin-error-centralauth-missing' );
+		}
+
+		if ( !$this->manager->getAuthenticationSessionData( self::SESSION_USERNAME_STAGE, false ) ) {
+			return $this->fail( 'wechatlogin-error-workflow' );
+		}
+
+		$identity = $this->identityFromSession();
+		if ( $identity === null ) {
+			return $this->fail( 'wechatlogin-error-workflow' );
+		}
+
+		// The identity may have been linked by another tab while the form was
+		// open. Log into the existing account instead of creating a second one.
+		$record = $this->store->findIdentity( $identity->appId, $identity->openId, $identity->unionId );
+		if ( $record !== null && $record->isLinked() ) {
+			$account = $this->accounts->findAccount( $record );
+			if ( !$account->isOK() ) {
+				$this->logIdentity( 'WeChat login rejected', $identity, [
+					'reason' => WeChatLoginStatus::message( $account )->getKey(),
+				] );
+				return AuthenticationResponse::newFail( WeChatLoginStatus::message( $account ) );
+			}
+
+			$username = (string)$account->getValue();
+			$this->storePendingLogin( $identity, $record->identityId, $username, false, [] );
+			$this->clearUsernameStage();
+			$this->logIdentity( 'WeChat login accepted', $identity, [
+				'user' => $username,
+				'new' => false,
+			] );
+			return AuthenticationResponse::newPass( $username );
+		}
+
+		$request = null;
+		foreach ( $reqs as $req ) {
+			if ( $req instanceof WeChatLoginUsernameRequest ) {
+				$request = $req;
+				break;
+			}
+		}
+		if ( $request === null ) {
+			return $this->fail( 'wechatlogin-error-workflow' );
+		}
+
+		$raw = is_string( $request->username ) ? trim( $request->username ) : '';
+		$prepared = $this->accounts->prepareNewAccountWithUsername( $identity, $raw );
+		if ( !$prepared->isOK() ) {
+			$key = WeChatLoginStatus::message( $prepared )->getKey();
+			if ( in_array( $key, [
+				'wechatlogin-error-username-invalid',
+				'wechatlogin-error-username-taken-manual',
+			], true ) ) {
+				// Recoverable: keep the user on the form with their input.
+				return $this->usernameForm( $raw, WeChatLoginStatus::message( $prepared ), 'warning' );
+			}
+
+			$this->logIdentity( 'WeChat account creation failed', $identity, [ 'reason' => $key ] );
+			return AuthenticationResponse::newFail( WeChatLoginStatus::message( $prepared ) );
+		}
+
+		$value = $prepared->getValue();
+		if ( !is_array( $value ) || !isset( $value['username'], $value['identityId'] ) ) {
+			return $this->fail( 'wechatlogin-error-database' );
+		}
+		$username = (string)$value['username'];
+		$identityId = (int)$value['identityId'];
+		$isNew = (bool)( $value['isNew'] ?? true );
+
+		$this->storePendingLogin( $identity, $identityId, $username, $isNew, [] );
+		$this->clearUsernameStage();
+		$this->logIdentity( 'WeChat login accepted', $identity, [
+			'user' => $username,
+			'new' => $isNew,
+		] );
+
+		return AuthenticationResponse::newPass( $username );
+	}
+
+	private function usernameForm( string $prefill, Message $message, string $type ): AuthenticationResponse {
+		return AuthenticationResponse::newUI(
+			[ new WeChatLoginUsernameRequest( $prefill ) ],
+			$message,
+			$type
+		);
+	}
+
+	private function identityData( WeChatLoginIdentity $identity ): array {
+		return [
+			'appId' => $identity->appId,
+			'openId' => $identity->openId,
+			'unionId' => $identity->unionId,
+			'nickname' => $identity->nickname,
+			'avatarUrl' => $identity->avatarUrl,
+			'language' => $identity->language,
+		];
+	}
+
+	private function identityFromSession(): ?WeChatLoginIdentity {
+		$data = $this->manager->getAuthenticationSessionData( self::SESSION_IDENTITY );
+		if ( !is_array( $data ) || empty( $data['appId'] ) || empty( $data['openId'] ) ) {
+			return null;
+		}
+
+		$unionId = isset( $data['unionId'] ) && $data['unionId'] !== ''
+			? (string)$data['unionId']
+			: null;
+
+		return new WeChatLoginIdentity(
+			(string)$data['appId'],
+			(string)$data['openId'],
+			$unionId,
+			(string)( $data['nickname'] ?? '' ),
+			(string)( $data['avatarUrl'] ?? '' ),
+			(string)( $data['language'] ?? 'zh_CN' )
+		);
+	}
+
+	private function clearUsernameStage(): void {
+		$this->manager->removeAuthenticationSessionData( self::SESSION_USERNAME_STAGE );
+	}
+
 	private function storePendingLogin(
 		WeChatLoginIdentity $identity,
 		int $identityId,
@@ -267,18 +429,14 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 		bool $isNew,
 		array $pending
 	): void {
-		$this->manager->setAuthenticationSessionData( self::SESSION_IDENTITY, [
-			'appId' => $identity->appId,
-			'openId' => $identity->openId,
-			'unionId' => $identity->unionId,
-			'nickname' => $identity->nickname,
-			'avatarUrl' => $identity->avatarUrl,
-			'language' => $identity->language,
-		] );
+		$this->manager->setAuthenticationSessionData( self::SESSION_IDENTITY, $this->identityData( $identity ) );
 		$this->manager->setAuthenticationSessionData( self::SESSION_IDENTITY_ID, $identityId );
 		$this->manager->setAuthenticationSessionData( self::SESSION_EXPECTED_USER, $username );
 		$this->manager->setAuthenticationSessionData( self::SESSION_IS_NEW, $isNew );
-		$this->manager->setAuthenticationSessionData( self::SESSION_RETURN_TO, (string)( $pending['returnTo'] ?? '' ) );
+
+		$returnTo = (string)( $pending['returnTo']
+			?? $this->manager->getAuthenticationSessionData( self::SESSION_RETURN_TO, '' ) );
+		$this->manager->setAuthenticationSessionData( self::SESSION_RETURN_TO, $returnTo );
 	}
 
 	public function postAuthentication( $user, AuthenticationResponse $response ) {
@@ -335,6 +493,7 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 		$this->manager->removeAuthenticationSessionData( self::SESSION_IS_NEW );
 		$this->manager->removeAuthenticationSessionData( self::SESSION_AUTO_CREATED );
 		$this->manager->removeAuthenticationSessionData( self::SESSION_RETURN_TO );
+		$this->manager->removeAuthenticationSessionData( self::SESSION_USERNAME_STAGE );
 
 		if ( !$ourPass ) {
 			try {
@@ -434,6 +593,20 @@ class WeChatLoginPrimaryAuthenticationProvider extends AbstractPrimaryAuthentica
 
 	public function continuePrimaryAccountLink( $user, array $reqs ) {
 		return AuthenticationResponse::newAbstain();
+	}
+
+	/**
+	 * Whether this login was supposed to create a new account, but the account
+	 * AuthManager found already existed.
+	 *
+	 * Used by the AuthManagerVerifyAuthentication hook as a last line of
+	 * defence against a concurrent account using the name the user just chose:
+	 * without this check AuthManager would silently log the WeChat user into
+	 * that other account.
+	 */
+	public static function isUnexpectedExistingAccount( AuthManager $authManager ): bool {
+		return (bool)$authManager->getAuthenticationSessionData( self::SESSION_IS_NEW, false )
+			&& !(bool)$authManager->getAuthenticationSessionData( self::SESSION_AUTO_CREATED, false );
 	}
 
 	private function fail( string $key, array $params = [] ): AuthenticationResponse {

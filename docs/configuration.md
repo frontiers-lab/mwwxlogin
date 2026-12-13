@@ -104,34 +104,54 @@ login fails with a permission error. The identity reservation is cleaned up.
 
 ## `$wgWeChatLoginUsernameMode`
 
-Type: `string`, default `'hash'`.
+Type: `string`, default `'manual'`.
 
-- `hash`: `<prefix><24 hex>`, for example `Wx4f2c9a0b1d3e5f70a1b2c3d4`.
-- `nickname`: `<sanitized nickname> <16 hex>`, for example `Alice 4f2c9a0b1d3e5f70`.
+- `manual` (default): when an unlinked WeChat identity logs in and
+  `$wgWeChatLoginAutoCreate` is true, the user must choose a wiki username
+  before the account is created. The field is prefilled with the sanitised
+  WeChat nickname when that is already a usable username; the user can edit or
+  replace it.
+- `hash`: legacy `<prefix><24 hex>`, for example `Wx4f2c9a0b1d3e5f70a1b2c3d4`.
+- `nickname`: legacy `<sanitized nickname> <16 hex>`, for example
+  `Alice 4f2c9a0b1d3e5f70`.
 
-Both suffixes are HMAC-SHA256 of `unionid` (or `appid:openid`) keyed by
-`$wgSecretKey`. This makes the name deterministic for the same WeChat identity,
-but unpredictable to anyone without the wiki secret. It prevents username
-pre-registration and account takeover.
+In `manual` mode the chosen name is validated with MediaWiki's own rules
+(`UserNameUtils::getCanonical()` with `RIGOR_USABLE`, then `isCreatable()`):
 
-Nickname mode is more readable but can still be spoofed visually (for example a
-nickname that looks like an administrator). Use hash mode if your wiki is
-sensitive to that.
+- length, title characters, IP-like names, reserved names and temp-user
+  reservations;
+- `$wgInvalidUsernameCharacters` and the 235-byte limit;
+- an existing local account;
+- in CentralAuth mode, an existing global account on any wiki.
 
-A generated name that is already in use is a fatal error, not a reason to pick a
-different name. This avoids bypassing a CentralAuth lock by creating a new
-account.
+A name that is invalid or already taken is a **recoverable error**: the user
+stays on the form, sees the reason and can try another name. A collision is
+never resolved by silently generating a different name.
+
+`manual` mode deliberately gives up the anti-pre-registration property of the
+HMAC suffix: names are chosen by users and can be squatted like any normal wiki
+username. If that matters to you, keep `hash` or `nickname`; those modes still
+use the HMAC suffix and still treat a generated-name collision as fatal (this
+avoids bypassing a CentralAuth lock by creating a suffixed account).
 
 The username is chosen when the account is created. Later WeChat nickname
 changes are stored in the mapping table for display but do not rename the wiki
-account.
+account. Renaming requires `Special:RenameUser` (or the equivalent maintenance
+script).
+
+In `manual` and legacy modes alike, the account is created **without a usable
+password**. The user can set one later at `Special:ChangePassword` (MediaWiki
+1.43 does not ask for the old password when changing it from a logged-in
+session), and can set an email at `Special:ChangeEmail` (also no password
+required). On wikis with `$wgEmailConfirmToEdit = true`, the user must set and
+confirm an email before editing.
 
 ## `$wgWeChatLoginUsernamePrefix`
 
 Type: `string`, default `'Wx'`.
 
-Prefix for hash-mode usernames. Ignored by nickname mode. If the prefix makes
-the name unusable, the extension falls back to `Wx`.
+Prefix for hash-mode usernames. Ignored by `manual` and `nickname` modes. If
+the prefix makes the name unusable, the extension falls back to `Wx`.
 
 ## `$wgWeChatLoginUnionIdPolicy`
 
@@ -214,7 +234,7 @@ $wgWeChatLoginApps = [
 
 $wgWeChatLoginStore = 'auto';
 $wgWeChatLoginAutoCreate = true;
-$wgWeChatLoginUsernameMode = 'hash';
+$wgWeChatLoginUsernameMode = 'manual';
 $wgWeChatLoginUsernamePrefix = 'Wx';
 $wgWeChatLoginUnionIdPolicy = 'prefer';
 $wgWeChatLoginAllowLink = true;

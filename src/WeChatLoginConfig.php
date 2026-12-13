@@ -23,6 +23,7 @@ class WeChatLoginConfig {
 	public const TYPE_QR = 'qrconnect';
 	public const TYPE_OAUTH = 'oauth2';
 
+	public const USERNAME_MANUAL = 'manual';
 	public const USERNAME_HASH = 'hash';
 	public const USERNAME_NICKNAME = 'nickname';
 
@@ -171,8 +172,13 @@ class WeChatLoginConfig {
 	}
 
 	public function getUsernameMode(): string {
-		$mode = (string)$this->mainConfig->get( 'WeChatLoginUsernameMode' );
-		return $mode === self::USERNAME_NICKNAME ? self::USERNAME_NICKNAME : self::USERNAME_HASH;
+		$mode = strtolower( trim( (string)$this->mainConfig->get( 'WeChatLoginUsernameMode' ) ) );
+		if ( in_array( $mode, [ self::USERNAME_HASH, self::USERNAME_NICKNAME ], true ) ) {
+			return $mode;
+		}
+		// Manual choice is the default and the safe fallback for unknown values:
+		// it never invents a name the user did not ask for.
+		return self::USERNAME_MANUAL;
 	}
 
 	public function getUsernamePrefix(): string {

@@ -111,4 +111,25 @@ class WeChatLoginConfigTest extends MediaWikiUnitTestCase {
 		$this->assertSame( 'https://example.org/custom', $config->getRedirectUri( 'web' ) );
 	}
 
+	public function testUsernameModeDefaultsToManual(): void {
+		$config = $this->makeConfig( [ 'WeChatLoginUsernameMode' => 'manual' ] );
+		$this->assertSame( WeChatLoginConfig::USERNAME_MANUAL, $config->getUsernameMode() );
+	}
+
+	public function testUsernameModeNormalisesUnknownValues(): void {
+		$config = $this->makeConfig( [ 'WeChatLoginUsernameMode' => 'something-else' ] );
+		$this->assertSame( WeChatLoginConfig::USERNAME_MANUAL, $config->getUsernameMode() );
+	}
+
+	public function testLegacyUsernameModesAreKept(): void {
+		$this->assertSame(
+			WeChatLoginConfig::USERNAME_HASH,
+			$this->makeConfig( [ 'WeChatLoginUsernameMode' => 'HASH' ] )->getUsernameMode()
+		);
+		$this->assertSame(
+			WeChatLoginConfig::USERNAME_NICKNAME,
+			$this->makeConfig( [ 'WeChatLoginUsernameMode' => 'nickname' ] )->getUsernameMode()
+		);
+	}
+
 }

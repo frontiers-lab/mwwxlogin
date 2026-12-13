@@ -100,19 +100,103 @@ class WeChatLoginAccountManager {
 	 * account, then attachCreatedUser() creates/attaches the CentralAuth global
 	 * account. No global account is created when local auto-creation fails.
 	 *
+	 * This is the legacy entry point used by the hash/nickname username modes.
+	 * A collision is fatal there: silently picking another generated name could
+	 * bypass a CentralAuth lock.
+	 *
 	 * @return StatusValue value: [ username => string, identityId => int, isNew => bool ]
 	 */
 	public function prepareNewAccount( WeChatLoginIdentity $identity ): StatusValue {
-		$central = $this->config->isCentralStore();
 		$username = $this->generateUsername( $identity );
 
-		if ( !$this->isUsernameAvailable( $username, $central ) ) {
+		if ( !$this->isUsernameAvailable( $username, $this->config->isCentralStore() ) ) {
 			// Do not silently pick another name. A name collision can mean the
 			// global account already exists (possibly locked), and creating a
 			// suffixed account could bypass a CentralAuth lock.
 			return StatusValue::newFatal( 'wechatlogin-error-username-taken' );
 		}
 
+		return $this->reservePreparedAccount( $identity, $username );
+	}
+
+	/**
+	 * Prepare a new account with a username the user chose.
+	 *
+	 * Unlike prepareNewAccount(), a collision is recoverable: the caller keeps
+	 * the user on the form and lets them pick another name.
+	 *
+	 * @return StatusValue value: [ username => string, identityId => int, isNew => bool ]
+	 */
+	public function prepareNewAccountWithUsername(
+		WeChatLoginIdentity $identity,
+		string $username
+	): StatusValue {
+		$validated = $this->validateChosenUsername( $username );
+		if ( !$validated->isOK() ) {
+			return $validated;
+		}
+		$canonical = (string)$validated->getValue();
+
+		if ( !$this->isUsernameAvailable( $canonical, $this->config->isCentralStore() ) ) {
+			return StatusValue::newFatal( 'wechatlogin-error-username-taken-manual' );
+		}
+
+		return $this->reservePreparedAccount( $identity, $canonical );
+	}
+
+	/**
+	 * Validate a username the user typed.
+	 *
+	 * @return StatusValue value: canonical username, or fatal
+	 *   wechatlogin-error-username-invalid
+	 */
+	public function validateChosenUsername( string $raw ): StatusValue {
+		$raw = trim( $raw );
+		if ( $raw === '' ) {
+			return StatusValue::newFatal( 'wechatlogin-error-username-invalid' );
+		}
+
+		// getCanonical() applies ucfirst, normalises underscores, rejects '#',
+		// and runs isValid()/isUsable(): length, IP-like names, reserved names,
+		// temp-user reservations and malformed titles.
+		$canonical = $this->userNameUtils->getCanonical( $raw, UserNameUtils::RIGOR_USABLE );
+		if ( $canonical === false ) {
+			return StatusValue::newFatal( 'wechatlogin-error-username-invalid' );
+		}
+
+		// isCreatable() adds $wgInvalidUsernameCharacters and the 235-byte
+		// limit that keeps per-user JS/CSS subpages working.
+		if ( !$this->userNameUtils->isCreatable( $canonical ) ) {
+			return StatusValue::newFatal( 'wechatlogin-error-username-invalid' );
+		}
+
+		return StatusValue::newGood( $canonical );
+	}
+
+	/**
+	 * Suggested prefill for the username form.
+	 *
+	 * Returns a sanitised nickname only when it is already a usable username;
+	 * otherwise an empty string, so the user starts from a clean field rather
+	 * than an invalid suggestion.
+	 */
+	public function suggestUsername( WeChatLoginIdentity $identity ): string {
+		$nickname = $this->sanitizeNickname( $identity->nickname );
+		if ( $nickname === '' ) {
+			return '';
+		}
+
+		$validated = $this->validateChosenUsername( $nickname );
+		return $validated->isOK() ? (string)$validated->getValue() : '';
+	}
+
+	/**
+	 * Shared post-validation reservation flow for both generated and manual
+	 * usernames.
+	 *
+	 * @return StatusValue value: [ username => string, identityId => int, isNew => bool ]
+	 */
+	private function reservePreparedAccount( WeChatLoginIdentity $identity, string $username ): StatusValue {
 		$reserve = $this->store->reserveIdentity( $identity, $username );
 		if ( !$reserve->isOK() ) {
 			return $reserve;
