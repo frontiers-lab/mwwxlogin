@@ -46,7 +46,7 @@
 	"wechatlogin-error-username-taken": "The generated wiki username is already in use. Please contact an administrator.",
 	"wechatlogin-error-username-taken-manual": "That username is already taken. Please choose another one.",
 	"wechatlogin-error-username-invalid": "That username cannot be used. Please choose another one.",
-	"wechatlogin-error-username-race": "That username was just taken by another account. Please choose another one.",
+	"wechatlogin-error-username-race": "That username was just taken by another account. Please start the WeChat login again and choose another name.",
 	"wechatlogin-error-create-failed": "The wiki account could not be created. Please try again or contact an administrator.",
 	"wechatlogin-error-username": "Could not generate a valid wiki username. Please contact an administrator.",
 	"wechatlogin-error-centralauth-missing": "CentralAuth is required by the current WeChat login configuration but is not available.",

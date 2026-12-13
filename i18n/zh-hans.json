@@ -46,7 +46,7 @@
 	"wechatlogin-error-username-taken": "生成的 wiki 用户名已被占用，请联系管理员。",
 	"wechatlogin-error-username-taken-manual": "这个用户名已被占用，请换一个。",
 	"wechatlogin-error-username-invalid": "这个用户名不可用，请换一个。",
-	"wechatlogin-error-username-race": "这个用户名刚被其他账号占用，请换一个。",
+	"wechatlogin-error-username-race": "这个用户名刚被其他账号占用，请重新发起微信登录并换一个用户名。",
 	"wechatlogin-error-create-failed": "无法创建 wiki 账号，请重试或联系管理员。",
 	"wechatlogin-error-username": "无法生成有效的 wiki 用户名，请联系管理员。",
 	"wechatlogin-error-centralauth-missing": "当前微信登录配置需要 CentralAuth，但 CentralAuth 不可用。",
