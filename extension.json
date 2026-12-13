@@ -8,9 +8,10 @@
 		"WeChatLogin contributors"
 	],
 	"url": "https://www.mediawiki.org/wiki/Extension:WeChatLogin",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"requires": {
-		"MediaWiki": ">= 1.43.0"
+		"MediaWiki": ">= 1.43.0",
+		"PHP": ">= 8.1"
 	},
 	"manifest_version": 2,
 	"AutoloadNamespaces": {
@@ -45,7 +46,8 @@
 				"WeChatLogin.Config",
 				"WeChatLogin.Client",
 				"WeChatLogin.AccountManager",
-				"WeChatLogin.StateManager"
+				"WeChatLogin.StateManager",
+				"WeChatLogin.Logger"
 			]
 		}
 	},
@@ -77,7 +79,7 @@
 	"config": {
 		"WeChatLoginApps": {
 			"value": [],
-			"description": "Map of app key to WeChat app credentials and type. Every app needs appid and secret. Optional keys: type (qrconnect|oauth2), scope, label (message key), redirect_uri, lang.",
+			"description": "Map of app key to WeChat app credentials and type. Every app needs appid and secret. Optional keys: type (qrconnect|oauth2), scope, label (message key; defaults to wechatlogin-button-qr for qrconnect and wechatlogin-button-official for oauth2), redirect_uri (absolute https URL), lang (zh_CN|zh_TW|en). Invalid apps are skipped and logged as warnings in the WeChatLogin log channel.",
 			"public": false
 		},
 		"WeChatLoginStore": {
@@ -86,11 +88,11 @@
 		},
 		"WeChatLoginAutoCreate": {
 			"value": true,
-			"description": "Create a wiki account automatically when a WeChat identity is not linked yet."
+			"description": "Create a wiki account automatically when a WeChat identity is not linked yet. WARNING: this bypasses the normal registration form, so anyone with a WeChat account can create an account even when public registration ($wgGroupPermissions['*']['createaccount']) is disabled, as long as autocreateaccount is granted. Set to false to require existing accounts to link WeChat manually."
 		},
 		"WeChatLoginUsernameMode": {
 			"value": "manual",
-			"description": "Username style for new accounts: manual (the user chooses a name; default), hash (pseudonymous Wx + HMAC) or nickname (sanitised WeChat nickname plus an HMAC suffix)."
+			"description": "Username style for new accounts: manual (the user chooses a name; default), hash (pseudonymous Wx + HMAC) or nickname (sanitised WeChat nickname plus an HMAC suffix). The hash and nickname modes require $wgSecretKey to be set."
 		},
 		"WeChatLoginUsernamePrefix": {
 			"value": "Wx",
@@ -98,7 +100,7 @@
 		},
 		"WeChatLoginUnionIdPolicy": {
 			"value": "prefer",
-			"description": "How to use WeChat unionid: prefer (use it when present), require (fail without it), ignore (use openid only)."
+			"description": "How to use WeChat unionid: prefer (use it when present), require (fail without it), ignore (use openid only). With multiple apps configured, prefer can create a duplicate account when one app does not return a unionid; require is recommended."
 		},
 		"WeChatLoginAllowLink": {
 			"value": true,
@@ -114,7 +116,7 @@
 		},
 		"WeChatLoginRedirectUri": {
 			"value": "",
-			"description": "Override the OAuth callback URL. Must exactly match the redirect URI registered with WeChat. Leave empty to use Special:WeChatLogin/callback on this wiki."
+			"description": "Override the OAuth callback URL. Must be an absolute https URL and exactly match the redirect URI registered with WeChat. Leave empty to use Special:WeChatLogin/callback on this wiki."
 		},
 		"WeChatLoginStateTtl": {
 			"value": 600,
@@ -126,7 +128,7 @@
 		},
 		"WeChatLoginLanguage": {
 			"value": "zh_CN",
-			"description": "Language passed to WeChat userinfo requests."
+			"description": "Language passed to WeChat userinfo requests: zh_CN, zh_TW or en."
 		}
 	}
 }

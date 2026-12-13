@@ -1,7 +1,8 @@
 # 微信新账号手动选择用户名（方案 A）设计
 
 - 日期：2026-12-13
-- 状态：已选定方案 A，进入实现
+- 状态：**已实现并归档**（方案 A 已落地，1.1.0 起为默认 `manual` 模式；本文为历史设计稿，不再更新）
+- 阅读注意：本文中的源码行号引用（如 §3 的 `Provider.php:238`、`SpecialWeChatLogin.php:224`）是撰写时的快照，此后代码已多次变更，行号基本已漂移、不可靠；函数名与设计结论仍可参考，现行行为以 `README.md`、`docs/` 与代码为准。
 - 范围：MediaWiki 1.43+，本地模式与 CentralAuth 模式
 - 相关文件：`src/Auth/WeChatLoginPrimaryAuthenticationProvider.php`、`src/WeChatLoginAccountManager.php`、`src/WeChatLoginConfig.php`、`src/Hooks/WeChatLoginHooks.php`、`extension.json`
 

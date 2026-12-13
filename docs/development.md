@@ -41,15 +41,25 @@ composer phpunit -- --testsuite extensions --filter WeChatLogin
 The tests use `MediaWikiUnitTestCase`, `HashConfig`, mock `UserNameUtils`, and
 `NullLogger`. They cover:
 
-- config normalisation (type aliases, invalid apps, store mode, clamps, manual
-  username mode)
-- authorize URL construction for both app types
-- hash/nickname username generation and sanitisation
+- config normalisation and validation warnings (type aliases, invalid/duplicate
+  apps, store mode, clamps, manual username mode, label fallback, boolean and
+  unionid-policy parsing)
+- authorize URL construction for both app types, and the client's
+  token/userinfo error handling (including userinfo-failure behaviour)
+- hash/nickname username generation and sanitisation, including the
+  empty-`$wgSecretKey` fail-closed path
 - manual username validation, canonicalisation, the username form request, and
   the username-stage lifetime across recoverable errors
+- state manager behaviour (one-time consumption, TTL, callback hand-off)
+- store behaviour (identity lookup, reservation, unionid backfill/conflict,
+  unlink) against a test database
 
-They do **not** cover database rows, CentralAuth, or the HTTP endpoints. Those
-need an integration test with a real wiki and a mock WeChat server.
+CI additionally installs CentralAuth, runs a SQLite job, and runs the PHP 8.1
+floor (the declared minimum), not only a newer PHP. Even so, a full
+CentralAuth farm (SUL2/SUL3) and the live WeChat endpoints are **not**
+covered: those need a real wiki farm and a real (or faithfully mocked) WeChat
+app, and the SUL3 recipe in `docs/centralauth.md` is untested. Do not claim
+otherwise.
 
 ## Manual test with a real wiki
 
@@ -64,8 +74,13 @@ need an integration test with a real wiki and a mock WeChat server.
    - a new WeChat identity: the username form appears; submit an invalid name,
      a reserved name, an existing name, then a free name
    - a linked WeChat identity: no username form
-   - link from `Special:WeChatLogin/manage`
+   - link from `Special:WeChatLogin/manage` (POST with token; a bare GET to
+     the link URL must not start the flow)
    - unlink (POST with token)
+   - cancel the authorization on the WeChat side; the error page offers a
+     return link
+   - open the wiki inside the WeChat browser and on desktop; check the
+     per-type button labels/scene presentation
    - a second login with the same WeChat identity
    - a different WeChat identity
 6. Check the `WeChatLogin` log channel.
