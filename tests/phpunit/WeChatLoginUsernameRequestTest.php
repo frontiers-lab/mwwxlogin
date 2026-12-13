@@ -34,9 +34,11 @@ class WeChatLoginUsernameRequestTest extends MediaWikiUnitTestCase {
 		$this->assertSame( 'Bob', $request->getFieldInfo()['username']['value'] );
 	}
 
-	public function testEmptyPrefillOmitsValue(): void {
+	public function testEmptyPrefillIsAnEmptyValue(): void {
 		$request = new WeChatLoginUsernameRequest();
-		$this->assertArrayNotHasKey( 'value', $request->getFieldInfo()['username'] );
+		// An explicit empty value stops the login page from filling the field
+		// with the browser's last login name.
+		$this->assertSame( '', $request->getFieldInfo()['username']['value'] );
 	}
 
 	public function testLoadFromSubmission(): void {

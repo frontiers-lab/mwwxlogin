@@ -168,7 +168,24 @@ really created the account). The `AuthManagerVerifyAuthentication` hook runs
 before the session user is switched and fails the login with
 `wechatlogin-error-username-race` when `SESSION_IS_NEW` is true but
 `SESSION_AUTO_CREATED` is not. `postAuthentication()` then deletes the
-reservation. Users retry with another name.
+reservation. The hook runs before the session user is set and cannot return to
+the username form, so the user must start the WeChat login again and choose
+another name. The same applies to name rejections from other providers
+(AntiSpoof, TitleBlacklist, CentralAuth) inside `AuthManager::autoCreateUser()`.
+
+### CentralAuth global account ownership
+
+`attachCreatedUser()` only attaches a global account when this login created it
+(`createGlobalAccount()` succeeded) or when the identity row already points at
+its global id (a linked identity logging in on another wiki). Any other
+pre-existing global account with the same name is refused with
+`wechatlogin-error-account-conflict`; it is never silently adopted. Locked and
+suppressed global accounts are rejected too.
+
+The availability check in `prepareNewAccountWithUsername()` also runs when
+CentralAuth is loaded but the mapping store is `local`: otherwise CentralAuth's
+own `autoCreatedAccount()` could attach the new local account to an existing
+global account with the same user-chosen name.
 
 ## Storage model
 

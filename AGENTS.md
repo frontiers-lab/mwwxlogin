@@ -264,7 +264,14 @@ do not claim they pass without running them.
   account. The `AuthManagerVerifyAuthentication` hook fails the login when
   `SESSION_IS_NEW` is set but `SESSION_AUTO_CREATED` is not. Do not remove it:
   it is what prevents a WeChat identity from being attached to a concurrently
-  registered account with the same name.
+  registered account with the same name. The hook cannot return to the username
+  form; the user restarts the WeChat login.
+- **CentralAuth ownership.** `attachCreatedUser()` may attach an existing global
+  account only when this login created it (`createGlobalAccount()` succeeded)
+  or the identity row's `wli_global_id` already points at it. Do not restore
+  the old "attach any existing but unattached global account" behavior; with
+  user-chosen names that would adopt a same-name account created on another
+  wiki.
 - **Callback domain.** `redirect_uri` must be on the same wiki/session domain
   as the login start. A cross-domain callback will lose the AuthManager session
   state unless CentralAuth's shared session/SUL3 setup provides it.

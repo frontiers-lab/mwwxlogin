@@ -122,11 +122,20 @@ In `manual` mode the chosen name is validated with MediaWiki's own rules
   reservations;
 - `$wgInvalidUsernameCharacters` and the 235-byte limit;
 - an existing local account;
-- in CentralAuth mode, an existing global account on any wiki.
+- an existing CentralAuth global account on any wiki. This check also runs when
+  the mapping store is `local` but CentralAuth is loaded.
 
-A name that is invalid or already taken is a **recoverable error**: the user
-stays on the form, sees the reason and can try another name. A collision is
-never resolved by silently generating a different name.
+A name that is invalid or already taken by a local/global account is a
+**recoverable error**: the user stays on the form, sees the reason and can try
+another name. A collision is never resolved by silently generating a different
+name.
+
+Checks performed later by AuthManager itself (AntiSpoof, TitleBlacklist,
+CentralAuth's attachment checks) cannot return to the username form; they fail
+the login, and the user must start the WeChat login again. Likewise, if the name
+is taken between the form submission and account creation, the login is aborted
+with `wechatlogin-error-username-race` rather than attaching the WeChat identity
+to the other account.
 
 `manual` mode deliberately gives up the anti-pre-registration property of the
 HMAC suffix: names are chosen by users and can be squatted like any normal wiki

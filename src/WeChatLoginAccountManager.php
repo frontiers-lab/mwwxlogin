@@ -109,7 +109,7 @@ class WeChatLoginAccountManager {
 	public function prepareNewAccount( WeChatLoginIdentity $identity ): StatusValue {
 		$username = $this->generateUsername( $identity );
 
-		if ( !$this->isUsernameAvailable( $username, $this->config->isCentralStore() ) ) {
+		if ( !$this->isUsernameAvailable( $username, $this->shouldCheckCentral() ) ) {
 			// Do not silently pick another name. A name collision can mean the
 			// global account already exists (possibly locked), and creating a
 			// suffixed account could bypass a CentralAuth lock.
@@ -137,7 +137,7 @@ class WeChatLoginAccountManager {
 		}
 		$canonical = (string)$validated->getValue();
 
-		if ( !$this->isUsernameAvailable( $canonical, $this->config->isCentralStore() ) ) {
+		if ( !$this->isUsernameAvailable( $canonical, $this->shouldCheckCentral() ) ) {
 			return StatusValue::newFatal( 'wechatlogin-error-username-taken-manual' );
 		}
 
@@ -323,11 +323,19 @@ class WeChatLoginAccountManager {
 		try {
 			$globalId = 0;
 			if ( $this->config->isCentralStore() ) {
+				// A linked identity already owns a global account; a fresh
+				// reservation does not. This is what distinguishes "attach the
+				// global account this identity already points at" from
+				// "adopt a same-name global account that appeared concurrently".
+				$record = $this->store->getIdentityRecordById( $identityId );
+				$ownedGlobalId = $record !== null ? $record->globalId : 0;
+
 				$centralUser = $this->centralUserByName( $user->getName() );
 				if ( $centralUser === null ) {
 					return StatusValue::newFatal( 'wechatlogin-error-centralauth-missing' );
 				}
 
+				$createdHere = false;
 				if ( !$centralUser->exists() ) {
 					if ( !$allowCreateGlobal ) {
 						// Do not silently create a passwordless global account
@@ -342,6 +350,13 @@ class WeChatLoginAccountManager {
 					if ( $centralUser === null || !$centralUser->exists() ) {
 						return StatusValue::newFatal( 'wechatlogin-error-create-failed' );
 					}
+					$createdHere = true;
+				}
+
+				if ( $centralUser->isLocked()
+					|| ( method_exists( $centralUser, 'isSuppressed' ) && $centralUser->isSuppressed() )
+				) {
+					return StatusValue::newFatal( 'wechatlogin-error-account-locked' );
 				}
 
 				$globalId = (int)$centralUser->getId();
@@ -359,6 +374,19 @@ class WeChatLoginAccountManager {
 						}
 					}
 				} else {
+					// Only the login that actually created this global account,
+					// or an identity that was already linked to it, may attach
+					// it. Any other pre-existing global account with the same
+					// user-chosen name belongs to someone else (possibly on
+					// another wiki); adopting it would be an account takeover.
+					// The second attachCreatedUser() call from
+					// postAuthentication() sees isAttached() above and still
+					// passes.
+					$isOwnGlobal = $createdHere
+						|| ( $ownedGlobalId > 0 && $ownedGlobalId === $globalId );
+					if ( !$isOwnGlobal ) {
+						return StatusValue::newFatal( 'wechatlogin-error-account-conflict' );
+					}
 					$this->attachAndName( $centralUser );
 				}
 			}
@@ -587,6 +615,14 @@ class WeChatLoginAccountManager {
 		}
 
 		return null;
+	}
+
+	private function shouldCheckCentral(): bool {
+		// Check whenever CentralAuth is loaded, not only when the mapping store
+		// is central. On a CentralAuth wiki with a local store, CentralAuth's
+		// own autoCreatedAccount() can otherwise attach the new local account
+		// to an existing global account with the same user-chosen name.
+		return $this->config->isCentralStore() || $this->config->isCentralAuthLoaded();
 	}
 
 	private function isUsernameAvailable( string $username, bool $central ): bool {

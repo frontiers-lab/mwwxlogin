@@ -31,10 +31,11 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
 			'type' => 'string',
 			'label' => new Message( 'wechatlogin-username-label' ),
 			'help' => new Message( 'wechatlogin-username-help' ),
+			// Always present, including as an empty string: this stops
+			// LoginSignupSpecialPage::postProcessFormDescriptor() from filling
+			// the field with the browser's last login name.
+			'value' => $value,
 		];
-		if ( $value !== '' ) {
-			$info['value'] = $value;
-		}
 
 		return [ 'username' => $info ];
 	}

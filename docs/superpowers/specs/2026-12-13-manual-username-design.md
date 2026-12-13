@@ -130,14 +130,16 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
         $value = is_string( $this->username ) && $this->username !== ''
             ? $this->username
             : $this->prefill;
-        return [
-            'username' => [
-                'type' => 'string',
-                'label' => new Message( 'wechatlogin-username-label' ),
-                'help' => new Message( 'wechatlogin-username-help' ),
-                'value' => $value !== '' ? $value : null,
-            ],
+        $info = [
+            'type' => 'string',
+            'label' => new Message( 'wechatlogin-username-label' ),
+            'help' => new Message( 'wechatlogin-username-help' ),
+            // Always present, including as '': stops the login page from
+            // filling the field with the browser's last login name.
+            'value' => $value,
         ];
+
+        return [ 'username' => $info ];
     }
 }
 ```
@@ -148,7 +150,9 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
 
 `AuthChangeFormFields` 钩子补充 `ACTION_LOGIN_CONTINUE`：
 
-- 当请求里存在 `WeChatLoginUsernameRequest` 时，给 `username` 字段加 `autofocus`、`maxlength`（235）、`placeholder-message`、`cssclass`（`mw-wechatlogin-username`）。
+- 当请求里存在 `WeChatLoginUsernameRequest` 时，给 `username` 字段加 `autofocus`、`maxlength`（235）、`cssclass`（`mw-wechatlogin-username`）。
+- 核心登录页会把请求字段与默认登录字段合并，默认字段的 `label-raw`/`placeholder-message` 优先，所以钩子必须**直接赋值** `label-message`/`placeholder-message`/`help-message` 并移除 `label-raw`/`label`，不能用 `+=`。
+- 请求里的 `value` 始终存在（包括空串），否则 `postProcessFormDescriptor()` 会用浏览器上次登录名填充字段。
 - 现有 `ACTION_LOGIN` 的按钮样式逻辑不变。
 
 ### 5.4 校验规则
@@ -159,21 +163,20 @@ class WeChatLoginUsernameRequest extends AuthenticationRequest {
 public function validateChosenUsername( string $raw ): StatusValue
 ```
 
-返回 `StatusValue::newGood( $canonical )` 或 fatal：
-
-- `wechatlogin-error-username-invalid`：空、超长、包含非法字符、IP/网段、保留名、以特殊字符开头等。
-- `wechatlogin-error-username-taken-manual`：本地已存在、CentralAuth 全局已存在。
-
-校验顺序：
+**只做语法/规范化校验**，返回 `StatusValue::newGood( $canonical )` 或 fatal `wechatlogin-error-username-invalid`：
 
 1. `trim()`，空串直接拒绝。
 2. `UserNameUtils::getCanonical( $raw, UserNameUtils::RIGOR_USABLE )`：处理首字母大写、下划线、`#`、保留名、长度（`$wgMaxNameChars`）、IP/网段、标题解析等。返回 `false` → 非法。
 3. `UserNameUtils::isCreatable( $canonical )`：`$wgInvalidUsernameCharacters` 与 235 字节限制。
-4. `isUsernameAvailable( $canonical, $central )`：
-   - `isUsable()` 复核；
-   - CentralAuth 模式：全局账号已存在 → 冲突（`centralUserByName()` 不可用时保守地视为冲突）；
-   - 本地账号存在（`READ_LATEST`）→ 冲突。
-5. AntiSpoof：不在这里重复实现。`AuthManager::autoCreateUser()` 会对所有 provider 调用 `testUserForCreation()`，AntiSpoof 的 pre-auth provider 因此生效；被拒绝时 AuthManager 返回 FAIL，`postAuthentication()` 会删除预留。
+
+账号存在性检查在 `prepareNewAccountWithUsername()` 中完成（见 5.5），返回 `wechatlogin-error-username-taken-manual`：
+
+- `isUsernameAvailable( $canonical, $checkCentral )` 先复核 `isUsable()`；
+- 本地账号存在（`READ_LATEST`）→ 冲突；
+- `$checkCentral` 为 true 时检查 CentralAuth 全局账号，存在 → 冲突（`centralUserByName()` 不可用时保守地视为冲突）；
+- `$checkCentral = isCentralStore() || isCentralAuthLoaded()`：即使在 CentralAuth wiki 上把 store 设成 `local`，也必须挡住全局同名账号，否则 CentralAuth 自己的 `autoCreatedAccount()` 可能把新本地账号挂到别人的全局账号上。
+
+AntiSpoof：不在这里重复实现。`AuthManager::autoCreateUser()` 会对所有 provider 调用 `testUserForCreation()`，AntiSpoof、CentralAuth、TitleBlacklist 等 pre-auth provider 因此生效；被拒绝时 AuthManager 返回 FAIL（无法回到用户名表单，见 5.6）。
 
 ### 5.5 预留与建号
 
@@ -211,7 +214,8 @@ public function suggestUsername( WeChatLoginIdentity $identity ): string
 - 新增 `AuthManagerVerifyAuthentication` 钩子处理器：
   - 仅处理 `action === ACTION_LOGIN` 且 `primaryId === WeChatLoginPrimaryAuthenticationProvider::ID`；
   - 若 `SESSION_IS_NEW === true` 且 `SESSION_AUTO_CREATED !== true`，把响应改成 `FAIL( wechatlogin-error-username-race )` 并返回 `false`。
-- 该钩子在设置会话用户之前执行，失败后 `postAuthentication()` 会删除预留行，用户可以用另一个名字重试。
+- 该钩子在设置会话用户之前执行；返回 `false` 后 AuthManager 会删除认证状态并返回 FAIL（`AuthManager.php:896-905`），登录页回到默认登录表单。这个机制**不能**把用户带回用户名表单，所以被抢注的用户需要重新发起微信登录、再选一个名字。`postAuthentication()` 会删除预留行。
+- 同类限制也适用于 AntiSpoof、CentralAuth、TitleBlacklist 等 provider 在 `AuthManager::autoCreateUser()` 中的 `testUserForCreation()` 拒绝：它们发生在我们校验之后，同样会终止整个登录。文档中“留在表单重填”只承诺覆盖我们自己的语法与存在性校验。
 
 **并发预留。** `wechatlogin_identity.wli_username` 不是唯一索引；两个不同微信身份可能同时预留同名。两者的 AuthManager 建号只有一个成功，另一个被上面的钩子拦住并清理预留。不要给 `wli_username` 加唯一索引（CentralAuth 共享表里存在历史数据，且账号名唯一性由 MediaWiki/CentralAuth 负责）。
 
@@ -229,7 +233,7 @@ public const SESSION_AUTO_CREATED = 'WeChatLogin:autoCreated'; // 改为 public
 private const SESSION_USERNAME_STAGE = 'WeChatLogin:usernameStage';
 ```
 
-第 1 阶段写入：`SESSION_IDENTITY`（数组）、`SESSION_RETURN_TO`、`SESSION_USERNAME_STAGE = true`。第 2 阶段读取后清除 `SESSION_USERNAME_STAGE`；`postAuthentication()` 在所有路径上都清理它。
+第 1 阶段写入：`SESSION_IDENTITY`（数组）、`SESSION_RETURN_TO`、`SESSION_USERNAME_STAGE = true`。`SESSION_RETURN_TO` 只作记录；最终跳转使用 OAuth state 里的 `returnToTitle`/`returnToQuery`，由回调页转成登录页的 `returnto`/`returntoquery`。`SESSION_USERNAME_STAGE` 必须在**可恢复的 UI 响应**（非法名、占用名）中保留，只在 PASS、已绑定登录、终态 FAIL 和 `postAuthentication()` 中清除；否则用户第二次提交时会因为“没有 callback 也没有 stage”而得到 `wechatlogin-error-username-workflow`。
 
 `SESSION_IDENTITY` 的数组结构沿用现有 `storePendingLogin()` 的格式（`appId`、`openId`、`unionId`、`nickname`、`avatarUrl`、`language`）。
 
@@ -249,9 +253,13 @@ private const SESSION_USERNAME_STAGE = 'WeChatLogin:usernameStage';
 
 ### 5.9 CentralAuth
 
-- 第 2 阶段的 `isUsernameAvailable()` 同时检查全局账号，任何 wiki 上已存在的全局名都会被拒绝。
+- 存在性检查：只要 CentralAuth 已加载（不仅是 central store），第 2 阶段就同时检查全局账号；任何 wiki 上已存在的全局名都会被拒绝。
 - 全局账号仍在 `attachCreatedUser()` 中、本地账号创建之后创建（保持既有不变量）。
-- 已知限制：在两个 wiki 上同时用同一个名字首次建号，可能一个本地账号建成、全局账号创建失败。此时身份未挂接，下次登录会再次进入选名流程；文档记录该限制，不通过提前创建全局账号来规避（会产生孤儿全局账号）。
+- **所有权检查**：`attachCreatedUser()` 只允许挂接两种全局账号：
+  1. 本次 `createGlobalAccount()` 真正创建的（`$createdHere`）；
+  2. identity 行的 `wli_global_id` 已经等于该全局 id 的（已绑定身份在新 wiki 登录）。
+  其他“已存在但未挂接”的全局账号一律返回 `wechatlogin-error-account-conflict`，不调用 `attachAndName()`；挂接前还检查 `isLocked()`/`isSuppressed()`。这防止在“用户选名校验通过”和“本地账号创建”之间，另一个 wiki 用同名创建全局账号后被本次登录静默“收养”。
+- 已知限制：在两个 wiki 上同时用同一个名字首次建号，可能一个本地账号建成、全局账号创建或所有权校验失败。此时身份未挂接，下次登录会再次进入选名流程；文档记录该限制，不通过提前创建全局账号来规避（会产生孤儿全局账号）。
 
 ### 5.10 密码与邮箱
 
@@ -289,13 +297,15 @@ private const SESSION_USERNAME_STAGE = 'WeChatLogin:usernameStage';
 单元测试（`tests/phpunit/`，`MediaWikiUnitTestCase`）：
 
 - `WeChatLoginConfigTest`：默认 `manual`；`hash`/`nickname` 保留；未知值归为 `manual`。
-- `WeChatLoginUsernameRequestTest`：字段类型/label/help、预填值、提交值优先于预填。
+- `WeChatLoginUsernameRequestTest`：字段类型/label/help、预填值、提交值优先于预填、空预填返回显式空值。
 - `WeChatLoginAccountManagerTest`：
   - `suggestUsername()` 清理标签/控制字符/非法字符，昵称为空时返回空串。
-  - `validateChosenUsername()`：合法名返回 canonical；小写首字母被 ucfirst；保留名、非法字符、IP、空串返回 `wechatlogin-error-username-invalid`；本地账号存在返回 `wechatlogin-error-username-taken-manual`。
-  - `prepareNewAccountWithUsername()`：成功预留；冲突时返回可重试错误键；预留后旧逻辑保持不变（用 mock store）。
+  - `validateChosenUsername()`：合法名返回 canonical；小写首字母被 ucfirst；保留名、非法字符、IP、空串返回 `wechatlogin-error-username-invalid`。
+  - `prepareNewAccountWithUsername()`：成功预留；本地账号存在返回 `wechatlogin-error-username-taken-manual`；冲突时返回可重试错误键；预留后旧逻辑保持不变（用 mock store）。
 
-- `WeChatLoginPrimaryAuthenticationProviderTest`：`isUnexpectedExistingAccount()` 在“新账号但未由本流程创建”时为 true，在自动创建或已绑定登录时为 false。
+- `WeChatLoginPrimaryAuthenticationProviderTest`：
+  - `isUnexpectedExistingAccount()` 在“新账号但未由本流程创建”时为 true，在自动创建或已绑定登录时为 false。
+  - 连续两次提交非法用户名都返回 UI，并且不删除 `SESSION_USERNAME_STAGE`。
 
 集成验证（CI 中运行 MediaWiki 环境）：
 

@@ -45,7 +45,8 @@ The tests use `MediaWikiUnitTestCase`, `HashConfig`, mock `UserNameUtils`, and
   username mode)
 - authorize URL construction for both app types
 - hash/nickname username generation and sanitisation
-- manual username validation, canonicalisation and the username form request
+- manual username validation, canonicalisation, the username form request, and
+  the username-stage lifetime across recoverable errors
 
 They do **not** cover database rows, CentralAuth, or the HTTP endpoints. Those
 need an integration test with a real wiki and a mock WeChat server.

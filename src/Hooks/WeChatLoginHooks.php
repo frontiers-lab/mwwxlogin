@@ -35,13 +35,19 @@ class WeChatLoginHooks {
 					continue;
 				}
 				if ( isset( $formDescriptor['username'] ) ) {
-					$formDescriptor['username'] += [
-						'autofocus' => true,
-						'maxlength' => 235,
-						'placeholder-message' => 'wechatlogin-username-placeholder',
-						'help-message' => 'wechatlogin-username-help',
-						'cssclass' => 'mw-wechatlogin-username',
-					];
+					// This hook runs after LoginSignupSpecialPage merged the
+					// default login fields, so assign directly: the default
+					// field otherwise keeps the core label/placeholder.
+					unset(
+						$formDescriptor['username']['label'],
+						$formDescriptor['username']['label-raw']
+					);
+					$formDescriptor['username']['label-message'] = 'wechatlogin-username-label';
+					$formDescriptor['username']['placeholder-message'] = 'wechatlogin-username-placeholder';
+					$formDescriptor['username']['help-message'] = 'wechatlogin-username-help';
+					$formDescriptor['username']['autofocus'] = true;
+					$formDescriptor['username']['maxlength'] = 235;
+					$formDescriptor['username']['cssclass'] = 'mw-wechatlogin-username';
 				}
 				break;
 			}

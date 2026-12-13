@@ -9,7 +9,13 @@
   recoverable: the user stays on the form and retries.
 - Added an `AuthManagerVerifyAuthentication` guard that aborts a login if the
   chosen username was taken between validation and account creation, instead of
-  attaching the WeChat identity to the other account.
+  attaching the WeChat identity to the other account. Such a login must be
+  restarted; it cannot return to the username form.
+- CentralAuth attachment verifies ownership: a global account is attached only
+  when this login created it or the identity is already linked to its global
+  id. A same-name global account created concurrently is refused with
+  `wechatlogin-error-account-conflict`. Global-name checks also run when the
+  mapping store is `local` but CentralAuth is loaded.
 - The previous HMAC-derived `hash` and `nickname` modes remain available as
   explicit opt-outs. They still treat a generated-name collision as fatal.
 - Existing accounts are unaffected; renaming still requires

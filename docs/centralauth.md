@@ -105,14 +105,23 @@ In the default `manual` mode the user chooses the name. A name that already
 exists as a global account on **any** wiki is rejected on the form with
 `wechatlogin-error-username-taken-manual`; the user picks another name. This is
 safe because the name is not derived from the identity, so choosing a different
-name is not a way around a lock.
+name is not a way around a lock. The global check also runs when the mapping
+store is `local` but CentralAuth is loaded, because CentralAuth can otherwise
+attach the new local account to a same-name global account.
+
+`attachCreatedUser()` also verifies ownership before attaching: it accepts a
+global account only when this login created it, or when the identity row
+already stores that global id (a linked identity logging in on another wiki).
+A same-name global account created concurrently on another wiki is refused with
+`wechatlogin-error-account-conflict` rather than adopted.
 
 Concurrent first-time creation of the same name on two wikis is a known small
 race: the local account may be created before the global account registration
-fails. The identity then remains unlinked, and the next login asks for a name
-again. The extension does not create the global account early to reserve the
-name, because that would leave an orphan global account if local auto-creation
-is denied.
+or ownership check fails. The identity then remains unlinked, and the next
+login asks for a name again (the name the user just created locally will be
+reported as taken). The extension does not create the global account early to
+reserve the name, because that would leave an orphan global account if local
+auto-creation is denied.
 
 ### Locked and suppressed accounts
 

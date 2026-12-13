@@ -74,6 +74,24 @@ class WeChatLoginStore {
 	}
 
 	/**
+	 * Load an identity row by id from the primary database.
+	 *
+	 * Used by the attach path to tell a global account this identity already
+	 * owns from a same-name global account that appeared concurrently.
+	 */
+	public function getIdentityRecordById( int $identityId ): ?WeChatLoginRecord {
+		try {
+			return $this->loadRecord( $identityId, $this->getWriteDb() );
+		} catch ( \Throwable $e ) {
+			$this->logger->warning(
+				'WeChatLogin store error in getIdentityRecordById',
+				[ 'exception' => $e ]
+			);
+			return null;
+		}
+	}
+
+	/**
 	 * Make sure an app row exists for an identity that was found by unionid.
 	 */
 	public function rememberApp( int $identityId, WeChatLoginIdentity $identity ): StatusValue {

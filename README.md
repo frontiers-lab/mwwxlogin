@@ -249,9 +249,12 @@ sequence.
 - Mapping lookups use `unionid` when available, then `(appid, openid)`. Unique
   indexes prevent one WeChat identity from being attached to two accounts.
 - New usernames in `manual` mode are chosen by the user and validated against
-  MediaWiki's rules, reserved names, local accounts and (with CentralAuth)
-  global accounts. A conflict keeps the user on the form; the extension never
-  invents a second name.
+  MediaWiki's rules, reserved names, local accounts and (when CentralAuth is
+  loaded) global accounts. A conflict from these checks keeps the user on the
+  form; the extension never invents a second name. If a name is taken between
+  validation and account creation, the login is aborted
+  (`wechatlogin-error-username-race`) instead of logging into the other
+  account; the user must restart the WeChat login.
 - The optional `hash`/`nickname` modes still append an HMAC of the WeChat
   identity keyed by `$wgSecretKey`. That makes generated names unpredictable
   and prevents an attacker from pre-registering the name of a target. Manual
