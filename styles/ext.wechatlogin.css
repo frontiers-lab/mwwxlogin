@@ -1,0 +1,63 @@
+/*
+ * WeChat brand button. Kept intentionally close to WeChat green (#07c160)
+ * while still inheriting the form's size and focus behaviour.
+ */
+
+.mw-wechatlogin-button {
+	background-color: #07c160 !important;
+	border-color: #07c160 !important;
+	color: #fff !important;
+	font-weight: 600;
+	width: 100%;
+	margin: 0.5em 0 1em;
+}
+
+.mw-wechatlogin-button:hover,
+.mw-wechatlogin-button:focus {
+	background-color: #06ad56 !important;
+	border-color: #06ad56 !important;
+	color: #fff !important;
+}
+
+.mw-wechatlogin-link-buttons {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5em;
+	margin: 1em 0;
+}
+
+.mw-wechatlogin-link-button {
+	display: block;
+	box-sizing: border-box;
+	padding: 0.6em 1em;
+	border-radius: 2px;
+	text-align: center;
+	text-decoration: none;
+}
+
+.mw-wechatlogin-links {
+	list-style: none;
+	margin: 1em 0;
+	padding: 0;
+}
+
+.mw-wechatlogin-links li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75em;
+	padding: 0.5em 0;
+	border-bottom: 1px solid #c8ccd1;
+}
+
+.mw-wechatlogin-app {
+	font-weight: 600;
+}
+
+.mw-wechatlogin-unlink-form {
+	margin: 0;
+}
+
+.mw-wechatlogin-unlink-button {
+	padding: 0.2em 0.8em;
+}

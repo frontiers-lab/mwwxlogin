@@ -1,0 +1,131 @@
+{
+	"name": "WeChatLogin",
+	"namemsg": "wechatlogin-name",
+	"descriptionmsg": "wechatlogin-desc",
+	"license-name": "GPL-2.0-or-later",
+	"type": "auth",
+	"author": [
+		"WeChatLogin contributors"
+	],
+	"url": "https://www.mediawiki.org/wiki/Extension:WeChatLogin",
+	"version": "1.0.0",
+	"requires": {
+		"MediaWiki": ">= 1.43.0"
+	},
+	"manifest_version": 2,
+	"AutoloadNamespaces": {
+		"MediaWiki\\Extension\\WeChatLogin\\": "src/"
+	},
+	"TestAutoloadNamespaces": {
+		"MediaWiki\\Extension\\WeChatLogin\\Tests\\": "tests/phpunit/"
+	},
+	"ServiceWiringFiles": [
+		"src/ServiceWiring.php"
+	],
+	"AuthManagerAutoConfig": {
+		"primaryauth": {
+			"WeChatLoginPrimaryAuthenticationProvider": {
+				"class": "MediaWiki\\Extension\\WeChatLogin\\Auth\\WeChatLoginPrimaryAuthenticationProvider",
+				"sort": 5,
+				"services": [
+					"WeChatLogin.Config",
+					"WeChatLogin.Client",
+					"WeChatLogin.Store",
+					"WeChatLogin.AccountManager",
+					"WeChatLogin.StateManager"
+				]
+			}
+		}
+	},
+	"SpecialPages": {
+		"WeChatLogin": {
+			"class": "MediaWiki\\Extension\\WeChatLogin\\Special\\SpecialWeChatLogin",
+			"services": [
+				"AuthManager",
+				"WeChatLogin.Config",
+				"WeChatLogin.Client",
+				"WeChatLogin.AccountManager",
+				"WeChatLogin.StateManager"
+			]
+		}
+	},
+	"Hooks": {
+		"AuthChangeFormFields": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onAuthChangeFormFields",
+		"BeforePageDisplay": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onBeforePageDisplay",
+		"LoadExtensionSchemaUpdates": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onLoadExtensionSchemaUpdates",
+		"TitleReadWhitelist": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onTitleReadWhitelist",
+		"LoginFormValidErrorMessages": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onLoginFormValidErrorMessages",
+		"SkinTemplateNavigation::Universal": "MediaWiki\\Extension\\WeChatLogin\\Hooks\\WeChatLoginHooks::onSkinTemplateNavigation__Universal"
+	},
+	"MessagesDirs": {
+		"WeChatLogin": [
+			"i18n"
+		]
+	},
+	"ResourceFileModulePaths": {
+		"localBasePath": "",
+		"remoteExtPath": "WeChatLogin"
+	},
+	"ResourceModules": {
+		"ext.wechatlogin.styles": {
+			"styles": [
+				"styles/ext.wechatlogin.css"
+			]
+		}
+	},
+	"config": {
+		"WeChatLoginApps": {
+			"value": [],
+			"description": "Map of app key to WeChat app credentials and type. Every app needs appid and secret. Optional keys: type (qrconnect|oauth2), scope, label (message key), redirect_uri, lang.",
+			"public": false
+		},
+		"WeChatLoginStore": {
+			"value": "auto",
+			"description": "Where identities are stored: auto (CentralAuth if installed, otherwise local), local, or central."
+		},
+		"WeChatLoginAutoCreate": {
+			"value": true,
+			"description": "Create a wiki account automatically when a WeChat identity is not linked yet."
+		},
+		"WeChatLoginUsernameMode": {
+			"value": "hash",
+			"description": "Username style for new accounts: hash (pseudonymous) or nickname (sanitised WeChat nickname plus an HMAC suffix)."
+		},
+		"WeChatLoginUsernamePrefix": {
+			"value": "Wx",
+			"description": "Prefix used for hash-mode usernames."
+		},
+		"WeChatLoginUnionIdPolicy": {
+			"value": "prefer",
+			"description": "How to use WeChat unionid: prefer (use it when present), require (fail without it), ignore (use openid only)."
+		},
+		"WeChatLoginAllowLink": {
+			"value": true,
+			"description": "Allow logged-in users to link a WeChat account from Special:WeChatLogin/manage."
+		},
+		"WeChatLoginAllowUnlink": {
+			"value": true,
+			"description": "Allow logged-in users to remove a WeChat link."
+		},
+		"WeChatLoginUseNicknameAsRealName": {
+			"value": false,
+			"description": "Copy the WeChat nickname into the wiki real-name field when creating an account."
+		},
+		"WeChatLoginRedirectUri": {
+			"value": "",
+			"description": "Override the OAuth callback URL. Must exactly match the redirect URI registered with WeChat. Leave empty to use Special:WeChatLogin/callback on this wiki."
+		},
+		"WeChatLoginStateTtl": {
+			"value": 600,
+			"description": "Lifetime of an OAuth state value in seconds (60-3600)."
+		},
+		"WeChatLoginHttpTimeout": {
+			"value": 10,
+			"description": "Timeout for WeChat API requests in seconds (1-60)."
+		},
+		"WeChatLoginLanguage": {
+			"value": "zh_CN",
+			"description": "Language passed to WeChat userinfo requests."
+		}
+	}
+}

@@ -1,0 +1,8 @@
+.DS_Store
+/vendor/
+/node_modules/
+/.phpunit.result.cache
+.env
+.env.*
+secrets/
+.claude
